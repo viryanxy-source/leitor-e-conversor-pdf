@@ -10,6 +10,7 @@ import { drizzle } from "drizzle-orm/libsql";
 import { Actions } from "./vendor/dist/actions.js";
 import { mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { initRodada2 } from "./rodada2-server.ts";
 
 const PORT = Number(process.env.PORT || 8787);
 const ROOT = new URL(".", import.meta.url).pathname;
@@ -110,14 +111,27 @@ const ctx: any = {
   viewer: undefined,
 };
 
+const handleRodada2 = await initRodada2({ client, blobs, root: ROOT });
+
 const MIME: Record<string,string> = {".html":"text/html; charset=utf-8",".js":"text/javascript; charset=utf-8",".css":"text/css; charset=utf-8",".json":"application/json",".webp":"image/webp",".png":"image/png",".jpg":"image/jpeg",".svg":"image/svg+xml",".ico":"image/x-icon",".pdf":"application/pdf"};
+
+// Fila única pra todo trabalho de PDF (ações da rodada 1 + /r2 da rodada 2):
+// o mupdf (wasm) não aguenta operações intercaladas e corrompe o estado.
+let pdfQueue: Promise<any> = Promise.resolve();
+function serialized<T>(fn: () => Promise<T>): Promise<T> {
+  const run = pdfQueue.then(fn, fn);
+  pdfQueue = run.catch(() => {});
+  return run;
+}
 
 const server = Bun.serve({
   port: PORT, hostname: "0.0.0.0",
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname === "/health") return Response.json({ ok: true, app: "leitor-e-conversor-pdf", actions: Object.keys(Actions) });
+    if (url.pathname === "/health") return Response.json({ ok: true, app: "leitor-e-conversor-pdf", rodada: 2, actions: Object.keys(Actions) });
+    if (url.pathname.startsWith("/r2/")) { const r = await serialized(() => handleRodada2(req, url)); if (r) return r; }
     if (url.pathname === "/actions" && req.method === "POST") {
+      return serialized(async () => {
       let body: any;
       try { body = await req.json(); } catch { return Response.json({ error: "invalid JSON body" }, { status: 400 }); }
       const def: any = (Actions as any)[body?.action];
@@ -133,6 +147,7 @@ const server = Bun.serve({
         console.error(`[actions] ${body?.action} failed:`, message);
         return Response.json({ error: message }, { status: 400 });
       }
+      });
     }
     if (url.pathname.startsWith("/blobs/")) {
       const key = decodeURIComponent(url.pathname.slice(7));

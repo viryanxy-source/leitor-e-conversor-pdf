@@ -3,7 +3,7 @@ FROM oven/bun:1
 WORKDIR /app
 COPY package.json ./
 RUN bun install
-COPY server.ts ./
+COPY server.ts rodada2-server.ts ./
 COPY public ./public
 COPY vendor ./vendor
 RUN mkdir -p data/blobs

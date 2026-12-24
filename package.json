@@ -1,1 +1,13 @@
-{"dependencies": {"@libsql/client": "^0.14.0", "drizzle-orm": "^0.45.2", "mupdf": "1.26.4"}, "name": "leitor-e-conversor-pdf-standalone", "private": true, "type": "module"}
+{
+  "dependencies": {
+    "@libsql/client": "^0.14.0",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@tesseract.js-data/por": "^1.0.0",
+    "drizzle-orm": "^0.45.2",
+    "mupdf": "1.26.4",
+    "tesseract.js": "5.1.1"
+  },
+  "name": "leitor-e-conversor-pdf-standalone",
+  "private": true,
+  "type": "module"
+}
