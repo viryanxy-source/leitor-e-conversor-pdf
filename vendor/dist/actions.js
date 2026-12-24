@@ -2229,6 +2229,28 @@ var $ZodEnum = /* @__PURE__ */ $constructor("$ZodEnum", (inst, def) => {
     return payload;
   };
 });
+var $ZodLiteral = /* @__PURE__ */ $constructor("$ZodLiteral", (inst, def) => {
+  $ZodType.init(inst, def);
+  if (def.values.length === 0) {
+    throw new Error("Cannot create literal schema with no valid values");
+  }
+  const values = new Set(def.values);
+  inst._zod.values = values;
+  inst._zod.pattern = new RegExp(`^(${def.values.map((o) => typeof o === "string" ? escapeRegex(o) : o ? escapeRegex(o.toString()) : String(o)).join("|")})$`);
+  inst._zod.parse = (payload, _ctx) => {
+    const input = payload.value;
+    if (values.has(input)) {
+      return payload;
+    }
+    payload.issues.push({
+      code: "invalid_value",
+      values: def.values,
+      input,
+      inst
+    });
+    return payload;
+  };
+});
 var $ZodTransform = /* @__PURE__ */ $constructor("$ZodTransform", (inst, def) => {
   $ZodType.init(inst, def);
   inst._zod.optin = "optional";
@@ -3466,6 +3488,44 @@ var enumProcessor = (schema, _ctx, json, _params) => {
     json.type = "string";
   json.enum = values;
 };
+var literalProcessor = (schema, ctx, json, _params) => {
+  const def = schema._zod.def;
+  const vals = [];
+  for (const val of def.values) {
+    if (val === undefined) {
+      if (ctx.unrepresentable === "throw") {
+        throw new Error("Literal `undefined` cannot be represented in JSON Schema");
+      }
+    } else if (typeof val === "bigint") {
+      if (ctx.unrepresentable === "throw") {
+        throw new Error("BigInt literals cannot be represented in JSON Schema");
+      } else {
+        vals.push(Number(val));
+      }
+    } else {
+      vals.push(val);
+    }
+  }
+  if (vals.length === 0) {} else if (vals.length === 1) {
+    const val = vals[0];
+    json.type = val === null ? "null" : typeof val;
+    if (ctx.target === "draft-04" || ctx.target === "openapi-3.0") {
+      json.enum = [val];
+    } else {
+      json.const = val;
+    }
+  } else {
+    if (vals.every((v) => typeof v === "number"))
+      json.type = "number";
+    if (vals.every((v) => typeof v === "string"))
+      json.type = "string";
+    if (vals.every((v) => typeof v === "boolean"))
+      json.type = "boolean";
+    if (vals.every((v) => v === null))
+      json.type = "null";
+    json.enum = vals;
+  }
+};
 var customProcessor = (_schema, ctx, _json, _params) => {
   if (ctx.unrepresentable === "throw") {
     throw new Error("Custom types cannot be represented in JSON Schema");
@@ -4356,6 +4416,27 @@ function _enum(values, params) {
     ...normalizeParams(params)
   });
 }
+var ZodLiteral = /* @__PURE__ */ $constructor("ZodLiteral", (inst, def) => {
+  $ZodLiteral.init(inst, def);
+  ZodType.init(inst, def);
+  inst._zod.processJSONSchema = (ctx, json, params) => literalProcessor(inst, ctx, json, params);
+  inst.values = new Set(def.values);
+  Object.defineProperty(inst, "value", {
+    get() {
+      if (def.values.length > 1) {
+        throw new Error("This schema contains multiple valid literal values. Use `.values` instead.");
+      }
+      return def.values[0];
+    }
+  });
+});
+function literal(value, params) {
+  return new ZodLiteral({
+    type: "literal",
+    values: Array.isArray(value) ? value : [value],
+    ...normalizeParams(params)
+  });
+}
 var ZodTransform = /* @__PURE__ */ $constructor("ZodTransform", (inst, def) => {
   $ZodTransform.init(inst, def);
   ZodType.init(inst, def);
@@ -5173,8 +5254,43 @@ function bindIfParam(value, column) {
 var eq = (left, right) => {
   return sql`${left} = ${bindIfParam(right, left)}`;
 };
+function and(...unfilteredConditions) {
+  const conditions = unfilteredConditions.filter((c) => c !== undefined);
+  if (conditions.length === 0) {
+    return;
+  }
+  if (conditions.length === 1) {
+    return new SQL(conditions);
+  }
+  return new SQL([
+    new StringChunk("("),
+    sql.join(conditions, new StringChunk(" and ")),
+    new StringChunk(")")
+  ]);
+}
+var lt = (left, right) => {
+  return sql`${left} < ${bindIfParam(right, left)}`;
+};
+function inArray(column, values) {
+  if (Array.isArray(values)) {
+    if (values.length === 0) {
+      return sql`false`;
+    }
+    return sql`${column} in ${values.map((v) => bindIfParam(v, column))}`;
+  }
+  return sql`${column} in ${bindIfParam(values, column)}`;
+}
+function isNull(value) {
+  return sql`${value} is null`;
+}
+function isNotNull(value) {
+  return sql`${value} is not null`;
+}
 
 // ../node_modules/drizzle-orm/sql/expressions/select.js
+function asc(column) {
+  return sql`${column} asc`;
+}
 function desc(column) {
   return sql`${column} desc`;
 }
@@ -9474,7 +9590,21 @@ var files = sqliteTable("files", {
   size: integer2("size").notNull(),
   blobKey: text("blob_key").notNull(),
   pageCount: integer2("page_count"),
+  favorite: integer2("favorite", { mode: "boolean" }).notNull().default(false),
+  folder: text("folder"),
+  lastOpenedAt: integer2("last_opened_at", { mode: "timestamp_ms" }),
+  lastPage: integer2("last_page").notNull().default(1),
+  deletedAt: integer2("deleted_at", { mode: "timestamp_ms" }),
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var bookmarks = sqliteTable("bookmarks", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  fileId: integer2("file_id").notNull(),
+  page: integer2("page").notNull(),
+  title: text("title").notNull(),
+  note: text("note").notNull().default(""),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
 
 // src/actions.ts
@@ -9485,6 +9615,11 @@ var fileShape = object({
   mime: string2(),
   size: number2(),
   pageCount: number2().nullable(),
+  favorite: boolean2(),
+  folder: string2().nullable(),
+  lastOpenedAt: string2().nullable(),
+  lastPage: number2(),
+  deletedAt: string2().nullable(),
   url: string2(),
   createdAt: string2()
 });
@@ -9495,6 +9630,11 @@ async function toShape(ctx, row) {
     mime: row.mime,
     size: row.size,
     pageCount: row.pageCount,
+    favorite: row.favorite,
+    folder: row.folder,
+    lastOpenedAt: row.lastOpenedAt?.toISOString() ?? null,
+    lastPage: row.lastPage,
+    deletedAt: row.deletedAt?.toISOString() ?? null,
     url: await ctx.blobs.getUrl(row.blobKey),
     createdAt: row.createdAt.toISOString()
   };
@@ -9509,15 +9649,83 @@ async function countPdfPages(bytes) {
     return null;
   }
 }
-async function storeFile(ctx, name, mime, bytes) {
+async function storeFile(ctx, name, mime, bytes, meta = {}) {
   const key = `files/${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   await ctx.blobs.put(key, bytes, { contentType: mime });
   const pageCount = mime === "application/pdf" ? await countPdfPages(bytes) : null;
   const db = ctx.db();
-  const [row] = await db.insert(files).values({ name, mime, size: bytes.byteLength, blobKey: key, pageCount }).returning();
+  const [row] = await db.insert(files).values({
+    name,
+    mime,
+    size: bytes.byteLength,
+    blobKey: key,
+    pageCount,
+    favorite: meta.favorite ?? false,
+    folder: meta.folder ?? null,
+    lastPage: Math.max(1, meta.lastPage ?? 1),
+    lastOpenedAt: meta.lastOpenedAt ?? null,
+    deletedAt: meta.deletedAt ?? null
+  }).returning();
   if (!row)
     throw new Error("N\xE3o consegui guardar o arquivo. Tenta de novo.");
   return row;
+}
+var TRASH_DAYS = 30;
+async function destroyFile(ctx, row) {
+  const db = ctx.db();
+  await ctx.blobs.delete(row.blobKey).catch(() => {
+    return;
+  });
+  const cached = await ctx.blobs.list(`pages/${row.id}/`).catch(() => []);
+  await Promise.all(cached.map((b) => ctx.blobs.delete(b.key).catch(() => {
+    return;
+  })));
+  await db.delete(bookmarks).where(eq(bookmarks.fileId, row.id));
+  await db.delete(files).where(eq(files.id, row.id));
+}
+async function purgeTrash(ctx) {
+  const db = ctx.db();
+  const cutoff = new Date(Date.now() - TRASH_DAYS * 24 * 60 * 60 * 1000);
+  const expired = await db.select().from(files).where(and(isNotNull(files.deletedAt), lt(files.deletedAt, cutoff)));
+  for (const row of expired)
+    await destroyFile(ctx, row);
+}
+var bookmarkShape = object({
+  id: number2(),
+  fileId: number2(),
+  page: number2(),
+  title: string2(),
+  note: string2(),
+  createdAt: string2(),
+  updatedAt: string2()
+});
+function bookmarkToShape(row) {
+  return {
+    id: row.id,
+    fileId: row.fileId,
+    page: row.page,
+    title: row.title,
+    note: row.note,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString()
+  };
+}
+function decodePdf(dataBase64) {
+  const bytes = new Uint8Array(Buffer.from(dataBase64, "base64"));
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_BYTES) {
+    throw new Error("N\xE3o consegui abrir o PDF. Tenta de novo.");
+  }
+  return bytes;
+}
+function openPdf(bytes) {
+  try {
+    return Document.openDocument(bytes, "application/pdf");
+  } catch {
+    throw new Error("Esse PDF n\xE3o abriu. Ele pode estar corrompido ou com senha.");
+  }
+}
+function normalizeText(text) {
+  return [...text.toLowerCase()].map((ch) => ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "") || ch).join("");
 }
 var Actions = {
   listFiles: defineAction({
@@ -9525,8 +9733,20 @@ var Actions = {
     request: object({}),
     response: object({ files: array(fileShape) }),
     async handler(ctx) {
+      await purgeTrash(ctx);
       const db = ctx.db();
-      const rows = await db.select().from(files).orderBy(desc(files.id));
+      const rows = await db.select().from(files).where(isNull(files.deletedAt)).orderBy(desc(files.id));
+      return { files: await Promise.all(rows.map((r) => toShape(ctx, r))) };
+    }
+  }),
+  listTrash: defineAction({
+    description: "Lista os arquivos na lixeira, do apagado mais recente pro mais antigo.",
+    request: object({}),
+    response: object({ files: array(fileShape) }),
+    async handler(ctx) {
+      await purgeTrash(ctx);
+      const db = ctx.db();
+      const rows = await db.select().from(files).where(isNotNull(files.deletedAt)).orderBy(desc(files.deletedAt));
       return { files: await Promise.all(rows.map((r) => toShape(ctx, r))) };
     }
   }),
@@ -9561,23 +9781,179 @@ var Actions = {
       return { ok: true };
     }
   }),
+  setFavorite: defineAction({
+    description: "Marca ou desmarca um arquivo como favorito.",
+    request: object({ id: number2().int().positive(), favorite: boolean2() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.update(files).set({ favorite: args.favorite }).where(eq(files.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  setFolder: defineAction({
+    description: "Move um arquivo para uma pasta da biblioteca, ou tira ele da pasta.",
+    request: object({
+      id: number2().int().positive(),
+      folder: string2().trim().max(80).nullable()
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.update(files).set({ folder: args.folder?.trim() ? args.folder.trim() : null }).where(eq(files.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  updateReading: defineAction({
+    description: "Guarda quando um arquivo foi aberto e em qual p\xE1gina a leitura parou.",
+    request: object({
+      id: number2().int().positive(),
+      page: number2().int().positive().max(1e5),
+      totalPages: number2().int().positive().max(1e5).nullable().optional()
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        return { ok: false };
+      const total = args.totalPages ?? row.pageCount;
+      await db.update(files).set({
+        lastOpenedAt: new Date,
+        lastPage: total ? Math.min(args.page, total) : args.page,
+        ...args.totalPages ? { pageCount: args.totalPages } : {}
+      }).where(eq(files.id, args.id));
+      return { ok: true };
+    }
+  }),
   deleteFile: defineAction({
-    description: "Apaga um arquivo da biblioteca de vez.",
+    description: "Move um arquivo pra lixeira, onde fica 30 dias antes de sumir de vez.",
+    request: object({ id: number2().int().positive() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.update(files).set({ deletedAt: new Date }).where(eq(files.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  trashFiles: defineAction({
+    description: "Move v\xE1rios arquivos pra lixeira de uma vez.",
+    request: object({ ids: array(number2().int().positive()).min(1).max(200) }),
+    response: object({ ok: boolean2(), count: number2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.update(files).set({ deletedAt: new Date }).where(inArray(files.id, args.ids));
+      ctx.invalidateQueries();
+      return { ok: true, count: args.ids.length };
+    }
+  }),
+  restoreFile: defineAction({
+    description: "Tira um arquivo da lixeira e devolve pra biblioteca.",
+    request: object({ id: number2().int().positive() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.update(files).set({ deletedAt: null }).where(eq(files.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  permanentDeleteFile: defineAction({
+    description: "Apaga um arquivo da lixeira de vez, sem volta.",
     request: object({ id: number2().int().positive() }),
     response: object({ ok: boolean2() }),
     async handler(ctx, args) {
       const db = ctx.db();
       const [row] = await db.select().from(files).where(eq(files.id, args.id));
-      if (row) {
-        await ctx.blobs.delete(row.blobKey).catch(() => {
-          return;
-        });
-        const cached = await ctx.blobs.list(`pages/${row.id}/`).catch(() => []);
-        await Promise.all(cached.map((b) => ctx.blobs.delete(b.key).catch(() => {
-          return;
-        })));
-        await db.delete(files).where(eq(files.id, args.id));
+      if (row)
+        await destroyFile(ctx, row);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  emptyTrash: defineAction({
+    description: "Esvazia a lixeira, apagando tudo de vez.",
+    request: object({}),
+    response: object({ ok: boolean2(), count: number2() }),
+    async handler(ctx) {
+      const db = ctx.db();
+      const rows = await db.select().from(files).where(isNotNull(files.deletedAt));
+      for (const row of rows)
+        await destroyFile(ctx, row);
+      ctx.invalidateQueries();
+      return { ok: true, count: rows.length };
+    }
+  }),
+  setFolderBulk: defineAction({
+    description: "Move v\xE1rios arquivos pra mesma pasta de uma vez.",
+    request: object({
+      ids: array(number2().int().positive()).min(1).max(200),
+      folder: string2().trim().max(80).nullable()
+    }),
+    response: object({ ok: boolean2(), count: number2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.update(files).set({ folder: args.folder?.trim() ? args.folder.trim() : null }).where(inArray(files.id, args.ids));
+      ctx.invalidateQueries();
+      return { ok: true, count: args.ids.length };
+    }
+  }),
+  listBookmarks: defineAction({
+    description: "Lista os marcadores e anota\xE7\xF5es de um arquivo, em ordem de p\xE1gina.",
+    request: object({ fileId: number2().int().positive() }),
+    response: object({ bookmarks: array(bookmarkShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const rows = await db.select().from(bookmarks).where(eq(bookmarks.fileId, args.fileId)).orderBy(asc(bookmarks.page), asc(bookmarks.id));
+      return { bookmarks: rows.map(bookmarkToShape) };
+    }
+  }),
+  listAllBookmarks: defineAction({
+    description: "Lista todos os marcadores da biblioteca, pra montar o backup.",
+    request: object({}),
+    response: object({ bookmarks: array(bookmarkShape) }),
+    async handler(ctx) {
+      const db = ctx.db();
+      const rows = await db.select().from(bookmarks).orderBy(asc(bookmarks.fileId), asc(bookmarks.page));
+      return { bookmarks: rows.map(bookmarkToShape) };
+    }
+  }),
+  saveBookmark: defineAction({
+    description: "Cria ou edita um marcador com anota\xE7\xE3o numa p\xE1gina, sem mexer no arquivo.",
+    request: object({
+      id: number2().int().positive().nullable().optional(),
+      fileId: number2().int().positive(),
+      page: number2().int().positive().max(1e5),
+      title: string2().trim().min(1).max(120),
+      note: string2().max(4000).default("")
+    }),
+    response: object({ bookmark: bookmarkShape }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      if (args.id) {
+        const [row] = await db.update(bookmarks).set({ page: args.page, title: args.title, note: args.note, updatedAt: new Date }).where(eq(bookmarks.id, args.id)).returning();
+        if (!row)
+          throw new Error("Marcador n\xE3o encontrado.");
+        ctx.invalidateQueries();
+        return { bookmark: bookmarkToShape(row) };
       }
+      const [row] = await db.insert(bookmarks).values({ fileId: args.fileId, page: args.page, title: args.title, note: args.note }).returning();
+      if (!row)
+        throw new Error("N\xE3o consegui guardar o marcador.");
+      ctx.invalidateQueries();
+      return { bookmark: bookmarkToShape(row) };
+    }
+  }),
+  deleteBookmark: defineAction({
+    description: "Apaga um marcador e a anota\xE7\xE3o dele.",
+    request: object({ id: number2().int().positive() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.delete(bookmarks).where(eq(bookmarks.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
     }
@@ -9755,6 +10131,287 @@ var Actions = {
         height: dims.height
       })));
       return { totalPages, pages, missing };
+    }
+  }),
+  searchPdf: defineAction({
+    description: "Busca uma palavra dentro do PDF e devolve as p\xE1ginas onde ela aparece, com trecho e posi\xE7\xE3o pra destacar.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      query: string2().trim().min(2).max(80)
+    }),
+    response: object({
+      totalPages: number2(),
+      totalHits: number2(),
+      results: array(object({
+        page: number2(),
+        count: number2(),
+        snippet: string2(),
+        boxes: array(object({ x: number2(), y: number2(), w: number2(), h: number2() }))
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Busca dentro s\xF3 funciona em PDF.");
+      const doc = openPdf(decodePdf(args.dataBase64));
+      const needle = normalizeText(args.query);
+      const results = [];
+      let totalHits = 0;
+      try {
+        const totalPages = doc.countPages();
+        const scan = Math.min(totalPages, 1000);
+        for (let i = 0;i < scan && results.length < 120; i++) {
+          const page = doc.loadPage(i);
+          try {
+            const stext = page.toStructuredText();
+            const text = stext.asText();
+            stext.destroy();
+            const norm = normalizeText(text);
+            let count = 0;
+            let first = -1;
+            let at = norm.indexOf(needle);
+            while (at !== -1 && count < 500) {
+              if (first === -1)
+                first = at;
+              count++;
+              at = norm.indexOf(needle, at + needle.length);
+            }
+            if (count === 0)
+              continue;
+            totalHits += count;
+            const start = Math.max(0, first - 55);
+            const snippet = (start > 0 ? "\u2026" : "") + text.slice(start, first + needle.length + 75).replace(/\s+/g, " ").trim() + "\u2026";
+            const bounds = page.getBounds();
+            const pw = bounds[2] - bounds[0] || 1;
+            const ph = bounds[3] - bounds[1] || 1;
+            let quads = [];
+            try {
+              quads = page.search(args.query, 40).flat();
+              if (!quads.length && needle !== args.query.toLowerCase()) {
+                quads = page.search(needle, 40).flat();
+              }
+            } catch {
+              quads = [];
+            }
+            const boxes = quads.slice(0, 40).map((q) => {
+              const xs = [q[0] ?? 0, q[2] ?? 0, q[4] ?? 0, q[6] ?? 0];
+              const ys = [q[1] ?? 0, q[3] ?? 0, q[5] ?? 0, q[7] ?? 0];
+              const x0 = Math.min(...xs);
+              const y0 = Math.min(...ys);
+              return {
+                x: (x0 - bounds[0]) / pw,
+                y: (y0 - bounds[1]) / ph,
+                w: (Math.max(...xs) - x0) / pw,
+                h: (Math.max(...ys) - y0) / ph
+              };
+            });
+            results.push({ page: i + 1, count, snippet, boxes });
+          } finally {
+            page.destroy();
+          }
+        }
+        return { totalPages, totalHits, results };
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  extractText: defineAction({
+    description: "Extrai o texto de algumas p\xE1ginas do PDF, pra leitura em voz alta.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      fromPage: number2().int().positive().max(1e5),
+      maxPages: number2().int().min(1).max(20).default(4)
+    }),
+    response: object({
+      totalPages: number2(),
+      pages: array(object({ page: number2(), text: string2() }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Leitura em voz alta s\xF3 funciona em PDF.");
+      const doc = openPdf(decodePdf(args.dataBase64));
+      try {
+        const totalPages = doc.countPages();
+        const pages = [];
+        const end = Math.min(totalPages, args.fromPage + args.maxPages - 1);
+        for (let p = args.fromPage;p <= end; p++) {
+          const page = doc.loadPage(p - 1);
+          try {
+            const stext = page.toStructuredText();
+            const text = stext.asText().replace(/[ \t]+/g, " ").trim();
+            stext.destroy();
+            pages.push({ page: p, text: text.slice(0, 12000) });
+          } finally {
+            page.destroy();
+          }
+        }
+        return { totalPages, pages };
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  pageTools: defineAction({
+    description: "Gera um PDF novo com as p\xE1ginas na ordem escolhida e rota\xE7\xF5es aplicadas (extrair, dividir, girar, apagar e reordenar), sem mexer no original.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      name: string2().trim().min(1).max(200),
+      pages: array(number2().int().positive()).min(1).max(600),
+      rotations: array(object({
+        page: number2().int().positive(),
+        degrees: union([literal(90), literal(180), literal(270)])
+      })).max(600).default([])
+    }),
+    response: object({ file: fileShape }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Ferramentas de p\xE1gina s\xF3 funcionam em PDF.");
+      const bytes = decodePdf(args.dataBase64);
+      let src;
+      try {
+        src = new PDFDocument(bytes);
+      } catch {
+        throw new Error("Esse PDF n\xE3o abriu. Ele pode estar corrompido ou com senha.");
+      }
+      const out = new PDFDocument;
+      try {
+        const total = src.countPages();
+        const pages = args.pages.filter((p) => p <= total);
+        if (!pages.length)
+          throw new Error("Nenhuma p\xE1gina v\xE1lida escolhida.");
+        for (const p of pages)
+          out.graftPage(-1, src, p - 1);
+        const rotByPage = new Map(args.rotations.map((r) => [r.page, r.degrees]));
+        pages.forEach((p, i) => {
+          const add = rotByPage.get(p);
+          if (!add)
+            return;
+          const page = out.loadPage(i);
+          try {
+            const obj = page.getObject();
+            const current = obj.getInheritable("Rotate").asNumber() || 0;
+            obj.put("Rotate", ((current + add) % 360 + 360) % 360);
+          } finally {
+            page.destroy();
+          }
+        });
+        const buffer = out.saveToBuffer("compress");
+        const merged = new Uint8Array(buffer.asUint8Array());
+        buffer.destroy();
+        const name = /\.pdf$/i.test(args.name) ? args.name : `${args.name}.pdf`;
+        const created = await storeFile(ctx, name, "application/pdf", merged);
+        ctx.invalidateQueries();
+        return { file: await toShape(ctx, created) };
+      } finally {
+        out.destroy();
+        src.destroy();
+      }
+    }
+  }),
+  renderPageImage: defineAction({
+    description: "Renderiza uma p\xE1gina do PDF como imagem JPG ou PNG pra compartilhar, sem guardar na biblioteca.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      page: number2().int().positive().max(1e5),
+      format: _enum(["jpg", "png"]).default("jpg"),
+      scale: number2().min(1).max(4).default(2.5)
+    }),
+    response: object({ name: string2(), mime: string2(), dataBase64: string2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("S\xF3 d\xE1 pra compartilhar p\xE1gina de PDF assim.");
+      const doc = openPdf(decodePdf(args.dataBase64));
+      try {
+        const total = doc.countPages();
+        const pageNo = Math.min(args.page, total);
+        const page = doc.loadPage(pageNo - 1);
+        try {
+          const pix = page.toPixmap(Matrix.scale(args.scale, args.scale), ColorSpace.DeviceRGB, false);
+          const img = args.format === "jpg" ? pix.asJPEG(90) : pix.asPNG();
+          pix.destroy();
+          const base = row.name.replace(/\.pdf$/i, "");
+          return {
+            name: `${base} - p\xE1gina ${pageNo}.${args.format}`,
+            mime: args.format === "jpg" ? "image/jpeg" : "image/png",
+            dataBase64: Buffer.from(img).toString("base64")
+          };
+        } finally {
+          page.destroy();
+        }
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  importFile: defineAction({
+    description: "Restaura um arquivo do backup com pasta, favorito, progresso, lixeira e marcadores.",
+    request: object({
+      name: string2().trim().min(1).max(200),
+      mime: string2().trim().min(1).max(120),
+      dataBase64: string2().min(1),
+      favorite: boolean2().default(false),
+      folder: string2().trim().max(80).nullable().default(null),
+      lastPage: number2().int().positive().max(1e5).default(1),
+      lastOpenedAt: string2().nullable().default(null),
+      deletedAt: string2().nullable().default(null),
+      bookmarks: array(object({
+        page: number2().int().positive().max(1e5),
+        title: string2().trim().min(1).max(120),
+        note: string2().max(4000).default("")
+      })).max(500).default([])
+    }),
+    response: object({ file: fileShape }),
+    async handler(ctx, args) {
+      const bytes = new Uint8Array(Buffer.from(args.dataBase64, "base64"));
+      if (bytes.byteLength === 0)
+        throw new Error("Um arquivo do backup veio vazio.");
+      if (bytes.byteLength > MAX_BYTES) {
+        throw new Error(`"${args.name}" passa de 25 MB e n\xE3o foi restaurado.`);
+      }
+      const parseDate = (v) => {
+        if (!v)
+          return null;
+        const d = new Date(v);
+        return Number.isNaN(d.getTime()) ? null : d;
+      };
+      const row = await storeFile(ctx, args.name, args.mime, bytes, {
+        favorite: args.favorite,
+        folder: args.folder?.trim() ? args.folder.trim() : null,
+        lastPage: args.lastPage,
+        lastOpenedAt: parseDate(args.lastOpenedAt),
+        deletedAt: parseDate(args.deletedAt)
+      });
+      if (args.bookmarks.length) {
+        const db = ctx.db();
+        await db.insert(bookmarks).values(args.bookmarks.map((b) => ({
+          fileId: row.id,
+          page: b.page,
+          title: b.title,
+          note: b.note
+        })));
+      }
+      ctx.invalidateQueries();
+      return { file: await toShape(ctx, row) };
     }
   })
 };

@@ -21,32 +21,50 @@ mkdirSync(BLOB_DIR, { recursive: true });
 
 const client = createClient({ url: `file:${DB_PATH}` });
 const db = drizzle(client);
-await client.executeMultiple(`CREATE TABLE IF NOT EXISTS entries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  text TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS entry_details (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  entry_id INTEGER NOT NULL,
-  text TEXT NOT NULL
-);
-
-DROP TABLE entries;
-
-DROP TABLE entry_details;
-
-CREATE TABLE IF NOT EXISTS files (
+// Migrações aditivas e seguras pra banco existente: nunca apaga dados.
+// Cria as tabelas se faltarem e adiciona só as colunas que ainda não existem
+// (favoritos/pastas/progresso de 17/12 + lixeira e marcadores do pacote novo).
+await client.executeMultiple(`CREATE TABLE IF NOT EXISTS files (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
   mime TEXT NOT NULL,
   size INTEGER NOT NULL,
   blob_key TEXT NOT NULL,
   page_count INTEGER,
+  favorite INTEGER NOT NULL DEFAULT 0,
+  folder TEXT,
+  last_opened_at INTEGER,
+  last_page INTEGER NOT NULL DEFAULT 1,
+  deleted_at INTEGER,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  file_id INTEGER NOT NULL,
+  page INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `);
+{
+  const info = await client.execute("PRAGMA table_info(files)");
+  const columns = new Set(info.rows.map((r: any) => String(r.name)));
+  const wanted: Record<string, string> = {
+    favorite: "INTEGER NOT NULL DEFAULT 0",
+    folder: "TEXT",
+    last_opened_at: "INTEGER",
+    last_page: "INTEGER NOT NULL DEFAULT 1",
+    deleted_at: "INTEGER",
+  };
+  for (const [name, type] of Object.entries(wanted)) {
+    if (!columns.has(name)) {
+      await client.execute(`ALTER TABLE files ADD COLUMN ${name} ${type}`);
+    }
+  }
+}
 
 function blobPaths(key: string) {
   const safe = Buffer.from(key).toString("base64url");
