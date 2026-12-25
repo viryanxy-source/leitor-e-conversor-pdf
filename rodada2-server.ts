@@ -361,6 +361,40 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
           }
           return json({ ok: true, imported: n });
         }
+        case "/r2/split": {
+          // Rodada 3: dividir em partes (intervalos, blocos ou página a página).
+          // Cada parte vira um PDF novo na biblioteca; o original não muda.
+          const doc = openPdf(b64ToBytes(body.dataBase64), body.password);
+          try {
+            const total = doc.countPages();
+            let ranges: [number, number][] = [];
+            if (body.mode === "pagina") {
+              for (let p = 1; p <= total; p++) ranges.push([p, p]);
+            } else if (body.mode === "blocos") {
+              const n = Math.max(1, Math.min(total, Number(body.blockSize || 10)));
+              for (let p = 1; p <= total; p += n) ranges.push([p, Math.min(total, p + n - 1)]);
+            } else {
+              ranges = (body.ranges || []).map((r: any) => [Number(r[0]), Number(r[1])]);
+            }
+            ranges = ranges.filter(([a, b]) => a >= 1 && b >= a && a <= total)
+              .map(([a, b]) => [a, Math.min(b, total)] as [number, number]);
+            if (!ranges.length) throw new Error("Nenhum intervalo válido. Confira as páginas (o documento tem " + total + ").");
+            if (ranges.length > 100) throw new Error("Muitas partes de uma vez (máximo 100). Divida em etapas.");
+            const base = String(body.baseName || "documento").replace(/\.pdf$/i, "");
+            const files = [];
+            for (let i = 0; i < ranges.length; i++) {
+              const [a, b] = ranges[i];
+              const out = new mupdf.PDFDocument();
+              try {
+                for (let p = a; p <= b; p++) out.graftPage(-1, doc, p - 1);
+                const bytes = out.saveToBuffer("garbage=4,compress=yes").asUint8Array();
+                const label = a === b ? `p${a}` : `p${a}-${b}`;
+                files.push(await storePdf(`${base}-parte${i + 1}-${label}.pdf`, bytes));
+              } finally { out.destroy(); }
+            }
+            return json({ files, totalPages: total });
+          } finally { doc.destroy(); }
+        }
         default:
           return json({ error: "rota r2 desconhecida" }, 404);
       }

@@ -13,8 +13,10 @@
     bytesB64: null, bytesFor: null, pageImg: null, pageImg2: null,
     annotations: {}, tool: "highlight", color: "#ffd400", drawing: null,
     signature: null, stamp: { x: 0.52, y: 0.76, w: 0.4, h: 0.13 }, stampTexts: [],
-    ocr: {}, settings: { double: false, crop: false, brightness: 100, applyBrightness: false },
+    ocr: {}, settings: { double: false, crop: false, brightness: 100, applyBrightness: false, dark: false },
     outline: null, thumbs: {}, ocrAbort: false, busy: false,
+    splitMode: "intervalos", resumoText: "",
+    compare: { a: null, b: null },
   };
 
   function toast(msg) {
@@ -119,11 +121,21 @@
     r2("/r2/kv", { key: "settings", value: state.settings }).catch(function () {});
     applyBrightnessToReader();
   }
+  // Rodada 3: página escura pra ler de noite. Inverte o fundo e gira a cor
+  // de volta (hue-rotate), então foto e cor não viram negativo.
+  function pageFilter() {
+    var parts = [];
+    if (state.settings.dark) parts.push("invert(1) hue-rotate(180deg)");
+    parts.push("brightness(" + state.settings.brightness + "%)");
+    return parts.join(" ");
+  }
   function applyBrightnessToReader() {
     var v = state.settings.applyBrightness ? state.settings.brightness : 100;
+    var f = (state.settings.dark ? "invert(1) hue-rotate(180deg) " : "") +
+      (v === 100 ? "" : "brightness(" + v + "%)");
     document.querySelectorAll("img").forEach(function (img) {
       if (img.closest("#r2-sheet")) return;
-      img.style.filter = v === 100 ? "" : "brightness(" + v + "%)";
+      if (img.style.filter !== f) img.style.filter = f;
     });
   }
 
@@ -232,7 +244,7 @@
   function pageWrapHTML(extra) {
     if (!state.file) return '<p class="r2-note">Nenhum PDF na biblioteca ainda. Importe um na aba Importar ou pelo botão + da tela principal.</p>';
     if (!state.pageImg) return '<p class="r2-note">Não consegui mostrar esta página (pode ter senha ou estar corrompida).</p>';
-    var bright = "filter:brightness(" + state.settings.brightness + "%)";
+    var bright = "filter:" + pageFilter();
     var imgs = state.settings.double && state.pageImg2
       ? '<div class="pages2"><img class="page" style="' + bright + '" src="' + state.pageImg + '" alt=""><img class="page" style="' + bright + '" src="' + state.pageImg2 + '" alt=""></div>'
       : '<img class="page" style="' + bright + '" src="' + state.pageImg + '" alt="">';
@@ -460,8 +472,9 @@
     return '<div class="r2-card"><h3>Modos de página</h3>' +
       '<div class="r2-row">' +
       '<button class="r2-chip' + (s.double ? " on" : "") + '" id="r2-double">Página dupla (livro aberto)</button>' +
-      '<button class="r2-chip' + (s.crop ? " on" : "") + '" id="r2-crop">Cortar margem branca</button></div>' +
-      '<p class="r2-note">Página dupla fica melhor com o celular deitado. O corte de margem tira o branco das bordas automaticamente.</p>' +
+      '<button class="r2-chip' + (s.crop ? " on" : "") + '" id="r2-crop">Cortar margem branca</button>' +
+      '<button class="r2-chip' + (s.dark ? " on" : "") + '" id="r2-dark">🌙 Página escura (noite)</button></div>' +
+      '<p class="r2-note">Página dupla fica melhor com o celular deitado. O corte de margem tira o branco das bordas automaticamente. A página escura deixa o fundo preto e a letra branca pra ler de noite, sem transformar foto em negativo — vale também no leitor principal e fica salva.</p>' +
       pageWrapHTML() + "</div>" +
       '<div class="r2-card"><h3>Brilho do leitor</h3>' +
       '<div class="r2-row"><span>🌑</span><input type="range" class="r2-range" id="r2-bright" min="30" max="150" value="' + s.brightness + '"><span>☀️</span></div>' +
@@ -502,8 +515,146 @@
       '<div id="r2-importstatus" class="r2-status"></div></div>';
   }
 
+  /* ---------- rodada 3: dividir, resumo, comparar ---------- */
+  function tabDividir() {
+    var m = state.splitMode;
+    var modes = [["intervalos", "Por intervalos"], ["blocos", "Blocos de páginas"], ["pagina", "Página a página"]];
+    return '<div class="r2-card"><h3>Dividir este PDF</h3>' +
+      '<p class="r2-note">Documento com ' + state.totalPages + ' página(s). Cada parte vira um PDF novo na biblioteca e o original fica como está.</p>' +
+      '<div class="r2-row">' + modes.map(function (x) {
+        return '<button class="r2-chip' + (m === x[0] ? " on" : "") + '" data-splitmode="' + x[0] + '">' + x[1] + "</button>";
+      }).join("") + "</div>" +
+      (m === "intervalos"
+        ? '<div style="margin-top:12px"><input type="text" id="r3-ranges" placeholder="Ex.: 1-3, 5, 8-10 (cada trecho vira um arquivo)"></div>'
+        : m === "blocos"
+          ? '<div style="margin-top:12px"><input type="text" inputmode="numeric" id="r3-blocksize" placeholder="Páginas por parte (ex.: 10)"></div>'
+          : '<p class="r2-note" style="margin-top:12px">Cada página vira um arquivo separado' +
+            (state.totalPages > 100 ? " — mas são " + state.totalPages + " páginas e o limite é 100 partes por vez, use intervalos ou blocos." : ".") + "</p>") +
+      '<div class="r2-row" style="margin-top:12px"><button class="r2-btn" id="r3-split">Dividir e salvar as partes</button></div>' +
+      '<div id="r3-splitresult" class="r2-status"></div></div>';
+  }
+  function parseRanges(text) {
+    var out = [];
+    String(text || "").split(",").forEach(function (part) {
+      var m = /^\s*(\d+)\s*(?:-\s*(\d+))?\s*$/.exec(part);
+      if (m) out.push([Number(m[1]), Number(m[2] || m[1])]);
+    });
+    return out;
+  }
+
+  function tabResumo() {
+    return '<div class="r2-card"><h3>Resumo de anotações e grifos</h3>' +
+      '<p class="r2-note">Junta marcadores, marca-texto, sublinhados e desenhos deste documento num arquivo de texto (.txt) solto, com a página e um trecho de cada um. Dá pra compartilhar ou baixar.</p>' +
+      '<div class="r2-row"><button class="r2-btn" id="r3-resumo-build">Montar resumo</button>' +
+      '<button class="r2-btn ghost" id="r3-resumo-share">Compartilhar .txt</button>' +
+      '<button class="r2-btn ghost" id="r3-resumo-download">Baixar .txt</button></div>' +
+      '<textarea id="r3-resumo-text" style="margin-top:12px;min-height:180px" placeholder="O resumo aparece aqui…">' +
+      esc(state.resumoText) + "</textarea></div>";
+  }
+  async function buildResumo() {
+    if (!state.file) throw new Error("Escolha um documento primeiro.");
+    var lines = ["Resumo de anotações e grifos", state.file.name, ""];
+    var marks = [];
+    try {
+      var data = await api("listBookmarks", { fileId: state.file.id });
+      marks = data.bookmarks || data.items || [];
+    } catch (e) { marks = []; }
+    if (marks.length) {
+      lines.push("MARCADORES");
+      marks.slice().sort(function (a, b) { return (a.page || 0) - (b.page || 0); }).forEach(function (b) {
+        lines.push("Página " + b.page + " — " + (b.title || "(sem título)") + (b.note ? ": " + b.note : ""));
+      });
+      lines.push("");
+    }
+    var pages = Object.keys(state.annotations).filter(function (p) { return state.annotations[p].length; })
+      .map(Number).sort(function (a, b) { return a - b; });
+    var kindLabel = { highlight: "Marca-texto", underline: "Sublinhado", draw: "Desenho" };
+    if (pages.length) {
+      lines.push("GRIFOS E MARCAÇÕES");
+      for (var i = 0; i < pages.length; i++) {
+        var p = pages[i];
+        var kinds = {};
+        state.annotations[p].forEach(function (it) { kinds[it.kind] = (kinds[it.kind] || 0) + 1; });
+        var desc = Object.keys(kinds).map(function (k) {
+          return kinds[k] + "× " + (kindLabel[k] || k).toLowerCase();
+        }).join(", ");
+        var trecho = "";
+        try {
+          var td = await api("extractText", { id: state.file.id, dataBase64: await fileBytes(), fromPage: p, maxPages: 1 });
+          trecho = ((td.pages && td.pages[0] && td.pages[0].text) || "").replace(/\s+/g, " ").trim();
+        } catch (e) { trecho = ""; }
+        if (!trecho && state.ocr[p]) trecho = state.ocr[p].replace(/\s+/g, " ").trim();
+        lines.push("Página " + p + " — " + desc + (trecho ? '\n  "' + trecho.slice(0, 220) + (trecho.length > 220 ? "…" : "") + '"' : ""));
+      }
+      lines.push("");
+    }
+    if (!marks.length && !pages.length)
+      lines.push("Nenhum marcador ou grifo neste documento ainda. Marque na aba Marcar e volte aqui.");
+    return lines.join("\n");
+  }
+
+  function compareSide(key) {
+    var c = state.compare[key];
+    if (!c) return '<div class="r3-cmp-side"><p class="r2-note">Escolha o documento.</p></div>';
+    var f = state.files.find(function (x) { return x.id === c.fileId; });
+    return '<div class="r3-cmp-side">' +
+      '<div class="r3-cmp-name">' + esc(f ? f.name : "") + "</div>" +
+      '<div class="r3-cmp-scroll">' + (c.img
+        ? '<img src="' + c.img + '" style="width:' + c.zoom + '%" alt="">'
+        : '<p class="r2-note">Carregando página…</p>') + "</div>" +
+      '<div class="r3-cmp-ctl"><button data-cmp="' + key + ':-1" aria-label="Página anterior">‹</button>' +
+      "<span>" + c.page + " / " + c.total + "</span>" +
+      '<button data-cmp="' + key + ':1" aria-label="Próxima página">›</button>' +
+      '<button data-cmpzoom="' + key + ':-25" aria-label="Diminuir zoom">−</button>' +
+      '<button data-cmpzoom="' + key + ':25" aria-label="Aumentar zoom">+</button></div></div>';
+  }
+  function tabComparar() {
+    var opts = function (sel) {
+      return state.files.map(function (f) {
+        return '<option value="' + f.id + '"' + (f.id === sel ? " selected" : "") + ">" + esc(f.name) + "</option>";
+      }).join("");
+    };
+    var a = state.compare.a, b = state.compare.b;
+    return '<div class="r2-card"><h3>Comparar dois PDFs</h3>' +
+      '<p class="r2-note">Lado a lado, cada um com página, rolagem e zoom próprios. Deita o celular pra ver maior.</p>' +
+      '<div class="r3-cmp-pick"><select id="r3-cmp-a" aria-label="Primeiro documento">' + opts(a && a.fileId) + "</select>" +
+      '<select id="r3-cmp-b" aria-label="Segundo documento">' + opts(b && b.fileId) + "</select></div>" +
+      '<div class="r3-cmp">' + compareSide("a") + compareSide("b") + "</div></div>";
+  }
+  async function loadCompare(key) {
+    var c = state.compare[key];
+    if (!c) return;
+    var f = state.files.find(function (x) { return x.id === c.fileId; });
+    if (!f) return;
+    try {
+      if (!c.bytes) {
+        var r = await fetch(f.url);
+        c.bytes = bufToB64(await r.arrayBuffer());
+      }
+      var data = await api("renderPages", { id: f.id, pages: [c.page], scale: 2, dataBase64: c.bytes });
+      if (data.totalPages) c.total = data.totalPages;
+      c.page = Math.min(Math.max(1, c.page), c.total || 1);
+      c.img = data.pages && data.pages[0] ? data.pages[0].url : null;
+    } catch (e) { c.img = null; status("Comparar: " + e.message); }
+    if (state.tab === "comparar") render();
+  }
+  function initCompare() {
+    if (!state.files.length) return;
+    if (!state.compare.a || !state.files.some(function (f) { return f.id === state.compare.a.fileId; })) {
+      var cur = state.file || state.files[0];
+      state.compare.a = { fileId: cur.id, page: state.page || 1, total: cur.pageCount || 1, img: null, zoom: 100, bytes: null };
+      loadCompare("a");
+    }
+    if (!state.compare.b || !state.files.some(function (f) { return f.id === state.compare.b.fileId; })) {
+      var other = state.files.find(function (f) { return f.id !== state.compare.a.fileId; }) || state.files[0];
+      state.compare.b = { fileId: other.id, page: 1, total: other.pageCount || 1, img: null, zoom: 100, bytes: null };
+      loadCompare("b");
+    }
+  }
+
   var TABS = [["marcar", "✏️ Marcar"], ["sumario", "☰ Sumário"], ["assinar", "✍️ Assinar"],
     ["ocr", "🔎 OCR"], ["texto", "Aa Texto"], ["pagina", "📖 Página"],
+    ["dividir", "✂️ Dividir"], ["resumo", "📝 Resumo"], ["comparar", "⚖️ Comparar"],
     ["proteger", "🔒 Proteger"], ["importar", "📥 Importar"]];
 
   function render() {
@@ -514,7 +665,8 @@
     var lbl = $("#r2-pagelbl");
     if (lbl) lbl.textContent = state.page + " / " + state.totalPages;
     var html = { marcar: tabMarcar, sumario: tabSumario, assinar: tabAssinar, ocr: tabOcr,
-      texto: tabTexto, pagina: tabPagina, proteger: tabProteger, importar: tabImportar }[state.tab]();
+      texto: tabTexto, pagina: tabPagina, dividir: tabDividir, resumo: tabResumo,
+      comparar: tabComparar, proteger: tabProteger, importar: tabImportar }[state.tab]();
     body.innerHTML = html + '<div id="r2-status" class="r2-status"></div>';
     bindTab();
     var img = $("#r2-pagewrap img.page");
@@ -662,10 +814,14 @@
     on("#r2-crop", "click", function () {
       state.settings.crop = !state.settings.crop; saveSettings(); render();
     });
+    on("#r2-dark", "click", function () {
+      state.settings.dark = !state.settings.dark; saveSettings(); render();
+      toast(state.settings.dark ? "Página escura ligada 🌙" : "Página escura desligada");
+    });
     on("#r2-bright", "input", function (e) {
       state.settings.brightness = Number(e.target.value);
       document.querySelectorAll("#r2-pagewrap img.page").forEach(function (img) {
-        img.style.filter = "brightness(" + state.settings.brightness + "%)";
+        img.style.filter = pageFilter();
       });
       applyBrightnessToReader();
     });
@@ -723,6 +879,94 @@
         status("Extras importados: " + res.imported + " item(ns).");
         if (state.file) await selectFile(state.file.id, true);
       } catch (err) { status("Importação falhou: " + err.message); }
+    });
+    // Rodada 3: dividir
+    document.querySelectorAll("[data-splitmode]").forEach(function (b) {
+      b.onclick = function () { state.splitMode = b.dataset.splitmode; render(); };
+    });
+    on("#r3-split", "click", async function () {
+      if (!state.file) { status("Escolha um documento primeiro."); return; }
+      var body = { mode: state.splitMode, baseName: baseName(), dataBase64: await fileBytes() };
+      if (state.splitMode === "intervalos") {
+        body.ranges = parseRanges(($("#r3-ranges") || {}).value);
+        if (!body.ranges.length) { status("Escreva os intervalos, ex.: 1-3, 5, 8-10."); return; }
+      }
+      if (state.splitMode === "blocos") {
+        body.blockSize = Number(($("#r3-blocksize") || {}).value || 0);
+        if (!body.blockSize) { status("Escreva quantas páginas por parte, ex.: 10."); return; }
+      }
+      status("Dividindo…");
+      try {
+        var res = await r2("/r2/split", body);
+        var msg = res.files.length + " parte(s) salva(s) na biblioteca:\n" +
+          res.files.map(function (f) { return "• " + f.name + " (" + f.pageCount + " pág., " + fmtSize(f.size) + ")"; }).join("\n");
+        var el = $("#r3-splitresult"); if (el) el.textContent = msg;
+        status("Pronto. O original não mudou.");
+        toast("PDF dividido ✂️");
+        await loadFiles(state.file.id);
+        state.tab = "dividir"; render();
+        var el2 = $("#r3-splitresult"); if (el2) el2.textContent = msg;
+      } catch (e) { status("Falhou: " + e.message); }
+    });
+    // Rodada 3: resumo
+    on("#r3-resumo-build", "click", async function () {
+      status("Montando o resumo…");
+      try {
+        state.resumoText = await buildResumo();
+        var ta = $("#r3-resumo-text"); if (ta) ta.value = state.resumoText;
+        status("Resumo pronto. Compartilhe ou baixe o .txt.");
+      } catch (e) { status("Falhou: " + e.message); }
+    });
+    var resumoFile = async function () {
+      if (!state.resumoText) state.resumoText = await buildResumo();
+      return new File([state.resumoText], baseName() + "-anotacoes.txt", { type: "text/plain" });
+    };
+    on("#r3-resumo-download", "click", async function () {
+      try {
+        var f = await resumoFile();
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(f); a.download = f.name; a.click();
+        status("Arquivo " + f.name + " baixado.");
+      } catch (e) { status("Falhou: " + e.message); }
+    });
+    on("#r3-resumo-share", "click", async function () {
+      try {
+        var f = await resumoFile();
+        if (navigator.canShare && navigator.canShare({ files: [f] })) {
+          await navigator.share({ files: [f], title: f.name });
+          status("Resumo compartilhado.");
+        } else {
+          var a = document.createElement("a");
+          a.href = URL.createObjectURL(f); a.download = f.name; a.click();
+          status("Este aparelho não compartilha arquivo direto daqui, então baixei o .txt pra você enviar.");
+        }
+      } catch (e) { if (e.name !== "AbortError") status("Falhou: " + e.message); }
+    });
+    // Rodada 3: comparar
+    if (state.tab === "comparar") initCompare();
+    ["a", "b"].forEach(function (key) {
+      on("#r3-cmp-" + key, "change", function (e) {
+        var f = state.files.find(function (x) { return x.id === Number(e.target.value); });
+        if (!f) return;
+        state.compare[key] = { fileId: f.id, page: 1, total: f.pageCount || 1, img: null, zoom: 100, bytes: null };
+        render(); loadCompare(key);
+      });
+    });
+    document.querySelectorAll("[data-cmp]").forEach(function (b) {
+      b.onclick = function () {
+        var parts = b.dataset.cmp.split(":"), c = state.compare[parts[0]];
+        if (!c) return;
+        c.page = Math.min(Math.max(1, c.page + Number(parts[1])), c.total || 1);
+        c.img = null; render(); loadCompare(parts[0]);
+      };
+    });
+    document.querySelectorAll("[data-cmpzoom]").forEach(function (b) {
+      b.onclick = function () {
+        var parts = b.dataset.cmpzoom.split(":"), c = state.compare[parts[0]];
+        if (!c) return;
+        c.zoom = Math.min(300, Math.max(50, c.zoom + Number(parts[1])));
+        render();
+      };
     });
     // Importar
     on("#r2-pickfolder", "click", function () { window.NakBridge.pickFolder(); });
@@ -803,6 +1047,20 @@
       t.onclick = function () { state.tab = t.dataset.tab; render(); };
     });
     render();
+    // Rodada 3: página escura/brilho valem no leitor principal desde a abertura
+    // e nas páginas que entram na rolagem depois.
+    r2("/r2/state").then(function (st) {
+      if (st.kv && st.kv.settings) {
+        state.settings = Object.assign(state.settings, st.kv.settings);
+        applyBrightnessToReader();
+      }
+    }).catch(function () {});
+    var obsTimer = null;
+    new MutationObserver(function () {
+      if (!state.settings.dark && !state.settings.applyBrightness) return;
+      clearTimeout(obsTimer);
+      obsTimer = setTimeout(applyBrightnessToReader, 120);
+    }).observe(document.body, { childList: true, subtree: true });
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build);
   else build();

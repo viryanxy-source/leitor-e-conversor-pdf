@@ -128,7 +128,7 @@ const server = Bun.serve({
   port: PORT, hostname: "0.0.0.0",
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname === "/health") return Response.json({ ok: true, app: "leitor-e-conversor-pdf", rodada: 2, actions: Object.keys(Actions) });
+    if (url.pathname === "/health") return Response.json({ ok: true, app: "leitor-e-conversor-pdf", rodada: 3, actions: Object.keys(Actions) });
     if (url.pathname.startsWith("/r2/")) { const r = await serialized(() => handleRodada2(req, url)); if (r) return r; }
     if (url.pathname === "/actions" && req.method === "POST") {
       return serialized(async () => {

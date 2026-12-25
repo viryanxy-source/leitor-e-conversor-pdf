@@ -64,3 +64,15 @@
 #r2-toast{position:fixed;left:50%;bottom:150px;transform:translateX(-50%);z-index:9992;background:#111;color:#fff;
   padding:12px 18px;border-radius:999px;font-size:14px;font-family:system-ui,sans-serif;display:none;max-width:88vw;text-align:center}
 input[type=range].r2-range{flex:1;accent-color:#111;height:40px}
+
+/* Rodada 3: comparar dois PDFs lado a lado */
+.r3-cmp-pick{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.r3-cmp-pick select{min-height:46px;border-radius:12px;border:1px solid #ccc;padding:0 8px;font-size:14px;min-width:0;width:100%}
+.r3-cmp{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.r3-cmp-side{min-width:0}
+.r3-cmp-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
+.r3-cmp-scroll{height:52vh;overflow:auto;background:#888;border-radius:8px;-webkit-overflow-scrolling:touch}
+.r3-cmp-scroll img{display:block;margin:0 auto}
+.r3-cmp-ctl{display:flex;align-items:center;gap:4px;margin-top:6px}
+.r3-cmp-ctl button{flex:1;min-height:42px;border-radius:10px;border:1px solid #bbb;background:transparent;color:inherit;font-size:17px;cursor:pointer}
+.r3-cmp-ctl span{font-size:13px;min-width:52px;text-align:center}
