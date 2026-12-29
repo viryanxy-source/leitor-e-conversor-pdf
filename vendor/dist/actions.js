@@ -9589,6 +9589,7 @@ var files = sqliteTable("files", {
   mime: text("mime").notNull(),
   size: integer2("size").notNull(),
   blobKey: text("blob_key").notNull(),
+  partCount: integer2("part_count").notNull().default(0),
   pageCount: integer2("page_count"),
   favorite: integer2("favorite", { mode: "boolean" }).notNull().default(false),
   folder: text("folder"),
@@ -9606,9 +9607,34 @@ var bookmarks = sqliteTable("bookmarks", {
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
   updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
+var annotations = sqliteTable("annotations", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  fileId: integer2("file_id").notNull(),
+  page: integer2("page").notNull(),
+  kind: text("kind", { enum: ["highlight", "underline", "draw"] }).notNull(),
+  color: text("color").notNull(),
+  width: real("width").notNull().default(0.006),
+  points: text("points").notNull(),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var ocrPages = sqliteTable("ocr_pages", {
+  id: integer2("id").primaryKey({ autoIncrement: true }),
+  fileId: integer2("file_id").notNull(),
+  page: integer2("page").notNull(),
+  text: text("text").notNull(),
+  updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
+var appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
+});
 
 // src/actions.ts
 var MAX_BYTES = 25 * 1024 * 1024;
+var MAX_ZIP_BYTES = 1024 * 1024 * 1024;
+var PART_BYTES = 8 * 1024 * 1024;
+var MAX_PARTS = Math.ceil(MAX_ZIP_BYTES / PART_BYTES);
 var fileShape = object({
   id: number2(),
   name: string2(),
@@ -9621,6 +9647,8 @@ var fileShape = object({
   lastPage: number2(),
   deletedAt: string2().nullable(),
   url: string2(),
+  partCount: number2(),
+  partUrls: array(string2()),
   createdAt: string2()
 });
 async function toShape(ctx, row) {
@@ -9635,7 +9663,9 @@ async function toShape(ctx, row) {
     lastOpenedAt: row.lastOpenedAt?.toISOString() ?? null,
     lastPage: row.lastPage,
     deletedAt: row.deletedAt?.toISOString() ?? null,
-    url: await ctx.blobs.getUrl(row.blobKey),
+    url: row.partCount > 0 ? await ctx.blobs.getUrl(`${row.blobKey}/0`) : await ctx.blobs.getUrl(row.blobKey),
+    partCount: row.partCount,
+    partUrls: row.partCount > 0 ? await Promise.all(Array.from({ length: row.partCount }, (_, i) => ctx.blobs.getUrl(`${row.blobKey}/${i}`))) : [],
     createdAt: row.createdAt.toISOString()
   };
 }
@@ -9673,14 +9703,23 @@ async function storeFile(ctx, name, mime, bytes, meta = {}) {
 var TRASH_DAYS = 30;
 async function destroyFile(ctx, row) {
   const db = ctx.db();
-  await ctx.blobs.delete(row.blobKey).catch(() => {
-    return;
-  });
+  if (row.partCount > 0) {
+    const parts = await ctx.blobs.list(`${row.blobKey}/`).catch(() => []);
+    await Promise.all(parts.map((b) => ctx.blobs.delete(b.key).catch(() => {
+      return;
+    })));
+  } else {
+    await ctx.blobs.delete(row.blobKey).catch(() => {
+      return;
+    });
+  }
   const cached = await ctx.blobs.list(`pages/${row.id}/`).catch(() => []);
   await Promise.all(cached.map((b) => ctx.blobs.delete(b.key).catch(() => {
     return;
   })));
   await db.delete(bookmarks).where(eq(bookmarks.fileId, row.id));
+  await db.delete(annotations).where(eq(annotations.fileId, row.id));
+  await db.delete(ocrPages).where(eq(ocrPages.fileId, row.id));
   await db.delete(files).where(eq(files.id, row.id));
 }
 async function purgeTrash(ctx) {
@@ -9727,6 +9766,75 @@ function openPdf(bytes) {
 function normalizeText(text) {
   return [...text.toLowerCase()].map((ch) => ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "") || ch).join("");
 }
+var pointShape = object({ x: number2().min(0).max(1), y: number2().min(0).max(1) });
+var annotationShape = object({
+  id: number2(),
+  fileId: number2(),
+  page: number2(),
+  kind: _enum(["highlight", "underline", "draw"]),
+  color: string2(),
+  width: number2(),
+  points: array(pointShape),
+  createdAt: string2()
+});
+function annotationToShape(row) {
+  let points = [];
+  try {
+    const parsed = JSON.parse(row.points);
+    if (Array.isArray(parsed))
+      points = parsed;
+  } catch {
+    points = [];
+  }
+  return {
+    id: row.id,
+    fileId: row.fileId,
+    page: row.page,
+    kind: row.kind,
+    color: row.color,
+    width: row.width,
+    points,
+    createdAt: row.createdAt.toISOString()
+  };
+}
+function hexToRgb(hex) {
+  const m = hex.replace("#", "");
+  const n = parseInt(m.length === 3 ? m.split("").map((c) => c + c).join("") : m, 16);
+  if (Number.isNaN(n))
+    return [1, 0.85, 0];
+  return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255];
+}
+async function getSetting(ctx, key) {
+  const db = ctx.db();
+  const [row] = await db.select().from(appSettings).where(eq(appSettings.key, key));
+  return row?.value ?? null;
+}
+async function putSetting(ctx, key, value) {
+  const db = ctx.db();
+  if (value == null) {
+    await db.delete(appSettings).where(eq(appSettings.key, key));
+    return;
+  }
+  const [existing] = await db.select().from(appSettings).where(eq(appSettings.key, key));
+  if (existing) {
+    await db.update(appSettings).set({ value, updatedAt: new Date }).where(eq(appSettings.key, key));
+  } else {
+    await db.insert(appSettings).values({ key, value });
+  }
+}
+function openPdfDocument(bytes) {
+  try {
+    return new PDFDocument(bytes);
+  } catch {
+    throw new Error("Esse PDF n\xE3o abriu. Ele pode estar corrompido ou com senha.");
+  }
+}
+function savePdfBytes(doc, options) {
+  const buffer = doc.saveToBuffer(options);
+  const bytes = new Uint8Array(buffer.asUint8Array());
+  buffer.destroy();
+  return bytes;
+}
 var Actions = {
   listFiles: defineAction({
     description: "Lista os arquivos guardados na biblioteca, do mais novo pro mais antigo.",
@@ -9751,11 +9859,12 @@ var Actions = {
     }
   }),
   uploadFile: defineAction({
-    description: "Guarda um arquivo (PDF, imagem ou outro documento) na biblioteca.",
+    description: "Guarda um arquivo (PDF, imagem, zip ou outro documento) na biblioteca, numa pasta se pedida.",
     request: object({
       name: string2().trim().min(1).max(200),
       mime: string2().trim().min(1).max(120),
-      dataBase64: string2().min(1)
+      dataBase64: string2().min(1),
+      folder: string2().trim().max(80).nullable().optional()
     }),
     response: object({ file: fileShape }),
     async handler(ctx, args) {
@@ -9765,9 +9874,87 @@ var Actions = {
       if (bytes.byteLength > MAX_BYTES) {
         throw new Error("Arquivo muito grande. O limite \xE9 25 MB por arquivo.");
       }
-      const row = await storeFile(ctx, args.name, args.mime, bytes);
+      const row = await storeFile(ctx, args.name, args.mime, bytes, {
+        folder: args.folder?.trim() ? args.folder.trim() : null
+      });
       ctx.invalidateQueries();
       return { file: await toShape(ctx, row) };
+    }
+  }),
+  uploadPart: defineAction({
+    description: "Guarda uma parte (8 MB) de um arquivo grande, como um zip de centenas de MB, durante o envio em partes.",
+    request: object({
+      uploadId: string2().regex(/^[a-z0-9-]{8,64}$/),
+      index: number2().int().min(0).max(MAX_PARTS),
+      dataBase64: string2().min(1)
+    }),
+    response: object({ ok: boolean2(), size: number2() }),
+    async handler(ctx, args) {
+      const bytes = new Uint8Array(Buffer.from(args.dataBase64, "base64"));
+      if (bytes.byteLength === 0 || bytes.byteLength > PART_BYTES) {
+        throw new Error("Uma parte do arquivo veio errada. Tenta de novo.");
+      }
+      await ctx.blobs.put(`chunked/${args.uploadId}/${args.index}`, bytes, {
+        contentType: "application/octet-stream"
+      });
+      return { ok: true, size: bytes.byteLength };
+    }
+  }),
+  finishChunkedUpload: defineAction({
+    description: "Fecha o envio em partes de um arquivo grande (zip at\xE9 1 GB) e guarda ele na biblioteca.",
+    request: object({
+      uploadId: string2().regex(/^[a-z0-9-]{8,64}$/),
+      name: string2().trim().min(1).max(200),
+      mime: string2().trim().min(1).max(120),
+      size: number2().int().positive().max(MAX_ZIP_BYTES),
+      partCount: number2().int().min(1).max(MAX_PARTS),
+      folder: string2().trim().max(80).nullable().optional()
+    }),
+    response: object({ file: fileShape }),
+    async handler(ctx, args) {
+      const expectedParts = Math.ceil(args.size / PART_BYTES);
+      if (args.partCount !== expectedParts) {
+        throw new Error("O envio ficou incompleto. Tenta de novo.");
+      }
+      const heads = await Promise.all(Array.from({ length: args.partCount }, (_, i) => ctx.blobs.head(`chunked/${args.uploadId}/${i}`)));
+      let total = 0;
+      for (let i = 0;i < heads.length; i++) {
+        const head = heads[i];
+        if (!head)
+          throw new Error("O envio ficou incompleto. Tenta de novo.");
+        const want = i < args.partCount - 1 ? PART_BYTES : args.size - PART_BYTES * (args.partCount - 1);
+        if (head.size !== want)
+          throw new Error("O envio ficou incompleto. Tenta de novo.");
+        total += head.size;
+      }
+      if (total !== args.size)
+        throw new Error("O envio ficou incompleto. Tenta de novo.");
+      const db = ctx.db();
+      const [row] = await db.insert(files).values({
+        name: args.name,
+        mime: args.mime,
+        size: args.size,
+        blobKey: `chunked/${args.uploadId}`,
+        partCount: args.partCount,
+        pageCount: null,
+        folder: args.folder?.trim() ? args.folder.trim() : null
+      }).returning();
+      if (!row)
+        throw new Error("N\xE3o consegui guardar o arquivo. Tenta de novo.");
+      ctx.invalidateQueries();
+      return { file: await toShape(ctx, row) };
+    }
+  }),
+  cancelChunkedUpload: defineAction({
+    description: "Apaga as partes de um envio de arquivo grande que foi cancelado ou falhou.",
+    request: object({ uploadId: string2().regex(/^[a-z0-9-]{8,64}$/) }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const parts = await ctx.blobs.list(`chunked/${args.uploadId}/`).catch(() => []);
+      await Promise.all(parts.map((b) => ctx.blobs.delete(b.key).catch(() => {
+        return;
+      })));
+      return { ok: true };
     }
   }),
   renameFile: defineAction({
@@ -10061,7 +10248,7 @@ var Actions = {
     request: object({
       id: number2().int().positive(),
       pages: array(number2().int().positive()).min(1).max(8),
-      scale: number2().min(1).max(4).default(2.5),
+      scale: number2().min(0.3).max(4).default(2.5),
       dataBase64: string2().min(1).optional()
     }),
     response: object({
@@ -10214,6 +10401,33 @@ var Actions = {
             page.destroy();
           }
         }
+        const db = ctx.db();
+        const ocrRows = await db.select().from(ocrPages).where(eq(ocrPages.fileId, args.id)).orderBy(asc(ocrPages.page));
+        for (const row of ocrRows) {
+          if (results.some((r) => r.page === row.page))
+            continue;
+          const norm = normalizeText(row.text);
+          let count = 0;
+          let first = -1;
+          let at = norm.indexOf(needle);
+          while (at !== -1 && count < 500) {
+            if (first === -1)
+              first = at;
+            count++;
+            at = norm.indexOf(needle, at + needle.length);
+          }
+          if (!count)
+            continue;
+          totalHits += count;
+          const start = Math.max(0, first - 55);
+          results.push({
+            page: row.page,
+            count,
+            snippet: (start > 0 ? "\u2026" : "") + row.text.slice(start, first + needle.length + 75).replace(/\s+/g, " ").trim() + "\u2026 (OCR)",
+            boxes: []
+          });
+        }
+        results.sort((a, b) => a.page - b.page);
         return { totalPages, totalHits, results };
       } finally {
         doc.destroy();
@@ -10250,7 +10464,14 @@ var Actions = {
             const stext = page.toStructuredText();
             const text = stext.asText().replace(/[ \t]+/g, " ").trim();
             stext.destroy();
-            pages.push({ page: p, text: text.slice(0, 12000) });
+            let finalText = text;
+            if (finalText.trim().length < 3) {
+              const db = ctx.db();
+              const [ocr] = await db.select().from(ocrPages).where(and(eq(ocrPages.fileId, args.id), eq(ocrPages.page, p)));
+              if (ocr)
+                finalText = ocr.text;
+            }
+            pages.push({ page: p, text: finalText.slice(0, 12000) });
           } finally {
             page.destroy();
           }
@@ -10378,7 +10599,18 @@ var Actions = {
         page: number2().int().positive().max(1e5),
         title: string2().trim().min(1).max(120),
         note: string2().max(4000).default("")
-      })).max(500).default([])
+      })).max(500).default([]),
+      annotations: array(object({
+        page: number2().int().positive().max(1e5),
+        kind: _enum(["highlight", "underline", "draw"]),
+        color: string2().max(20),
+        width: number2().min(0.001).max(0.1).default(0.006),
+        points: array(object({ x: number2().min(0).max(1), y: number2().min(0).max(1) })).min(1).max(2000)
+      })).max(2000).default([]),
+      ocr: array(object({
+        page: number2().int().positive().max(1e5),
+        text: string2().max(60000)
+      })).max(1000).default([])
     }),
     response: object({ file: fileShape }),
     async handler(ctx, args) {
@@ -10410,8 +10642,936 @@ var Actions = {
           note: b.note
         })));
       }
+      if (args.annotations.length || args.ocr.length) {
+        const db = ctx.db();
+        if (args.annotations.length) {
+          await db.insert(annotations).values(args.annotations.map((a) => ({
+            fileId: row.id,
+            page: a.page,
+            kind: a.kind,
+            color: a.color,
+            width: a.width,
+            points: JSON.stringify(a.points)
+          })));
+        }
+        if (args.ocr.length) {
+          await db.insert(ocrPages).values(args.ocr.map((o) => ({ fileId: row.id, page: o.page, text: o.text })));
+        }
+      }
       ctx.invalidateQueries();
       return { file: await toShape(ctx, row) };
+    }
+  }),
+  listAnnotations: defineAction({
+    description: "Lista as marca\xE7\xF5es (grifo, sublinhado e desenho) de um arquivo.",
+    request: object({ fileId: number2().int().positive() }),
+    response: object({ annotations: array(annotationShape) }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const rows = await db.select().from(annotations).where(eq(annotations.fileId, args.fileId)).orderBy(asc(annotations.id));
+      return { annotations: rows.map(annotationToShape) };
+    }
+  }),
+  listAllAnnotations: defineAction({
+    description: "Lista todas as marca\xE7\xF5es da biblioteca, pra montar o backup.",
+    request: object({}),
+    response: object({ annotations: array(annotationShape) }),
+    async handler(ctx) {
+      const db = ctx.db();
+      const rows = await db.select().from(annotations).orderBy(asc(annotations.id));
+      return { annotations: rows.map(annotationToShape) };
+    }
+  }),
+  saveAnnotation: defineAction({
+    description: "Guarda um grifo, sublinhado ou desenho numa p\xE1gina, sem mexer no PDF original.",
+    request: object({
+      fileId: number2().int().positive(),
+      page: number2().int().positive().max(1e5),
+      kind: _enum(["highlight", "underline", "draw"]),
+      color: string2().trim().min(4).max(20),
+      width: number2().min(0.001).max(0.1).default(0.006),
+      points: array(pointShape).min(1).max(2000)
+    }),
+    response: object({ annotation: annotationShape }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.insert(annotations).values({
+        fileId: args.fileId,
+        page: args.page,
+        kind: args.kind,
+        color: args.color,
+        width: args.width,
+        points: JSON.stringify(args.points)
+      }).returning();
+      if (!row)
+        throw new Error("N\xE3o consegui guardar a marca\xE7\xE3o.");
+      ctx.invalidateQueries();
+      return { annotation: annotationToShape(row) };
+    }
+  }),
+  deleteAnnotation: defineAction({
+    description: "Apaga uma marca\xE7\xE3o da p\xE1gina.",
+    request: object({ id: number2().int().positive() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.delete(annotations).where(eq(annotations.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  clearAnnotations: defineAction({
+    description: "Apaga todas as marca\xE7\xF5es de um arquivo.",
+    request: object({ fileId: number2().int().positive() }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      await db.delete(annotations).where(eq(annotations.fileId, args.fileId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  getOutline: defineAction({
+    description: "L\xEA o sum\xE1rio (\xEDndice de cap\xEDtulos) real do PDF, se ele tiver um.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1)
+    }),
+    response: object({
+      totalPages: number2(),
+      items: array(object({ title: string2(), page: number2(), depth: number2() }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Sum\xE1rio s\xF3 existe em PDF.");
+      const doc = openPdf(decodePdf(args.dataBase64));
+      try {
+        const totalPages = doc.countPages();
+        const items = [];
+        const walk = (list, depth) => {
+          if (!list || items.length >= 500)
+            return;
+          for (const item of list) {
+            const title = (item.title ?? "").trim();
+            let page = typeof item.page === "number" ? item.page + 1 : 0;
+            if (!page && item.uri) {
+              try {
+                page = doc.resolveLink(item.uri) + 1;
+              } catch {
+                page = 0;
+              }
+            }
+            if (title && page >= 1 && page <= totalPages) {
+              items.push({ title, page, depth: Math.min(depth, 4) });
+            }
+            walk(item.down, depth + 1);
+          }
+        };
+        walk(doc.loadOutline(), 0);
+        return { totalPages, items };
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  getPageWords: defineAction({
+    description: "Devolve as palavras de uma p\xE1gina com posi\xE7\xE3o, pra selecionar, copiar, ver significado ou traduzir.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      page: number2().int().positive().max(1e5)
+    }),
+    response: object({
+      totalPages: number2(),
+      source: _enum(["pdf", "ocr", "none"]),
+      text: string2(),
+      words: array(object({
+        text: string2(),
+        x: number2(),
+        y: number2(),
+        w: number2(),
+        h: number2()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Sele\xE7\xE3o de texto s\xF3 funciona em PDF.");
+      const doc = openPdf(decodePdf(args.dataBase64));
+      try {
+        const totalPages = doc.countPages();
+        const pageNo = Math.min(args.page, totalPages);
+        const page = doc.loadPage(pageNo - 1);
+        try {
+          const bounds = page.getBounds();
+          const pw = bounds[2] - bounds[0] || 1;
+          const ph = bounds[3] - bounds[1] || 1;
+          const words = [];
+          let current = null;
+          const flush = () => {
+            if (current && current.text.trim()) {
+              words.push({
+                text: current.text,
+                x: (current.x0 - bounds[0]) / pw,
+                y: (current.y0 - bounds[1]) / ph,
+                w: Math.max((current.x1 - current.x0) / pw, 0.005),
+                h: Math.max((current.y1 - current.y0) / ph, 0.005)
+              });
+            }
+            current = null;
+          };
+          const stext = page.toStructuredText();
+          stext.walk({
+            onChar(c, _origin, _font, _size, quad) {
+              if (/\s/.test(c)) {
+                flush();
+                return;
+              }
+              const xs = [quad[0], quad[2], quad[4], quad[6]];
+              const ys = [quad[1], quad[3], quad[5], quad[7]];
+              const x0 = Math.min(...xs);
+              const x1 = Math.max(...xs);
+              const y0 = Math.min(...ys);
+              const y1 = Math.max(...ys);
+              if (current && Math.abs(y0 - current.y0) > Math.max(6, (current.y1 - current.y0) * 0.8)) {
+                flush();
+              }
+              if (!current)
+                current = { text: c, x0, y0, x1, y1 };
+              else {
+                current.text += c;
+                current.x0 = Math.min(current.x0, x0);
+                current.x1 = Math.max(current.x1, x1);
+                current.y0 = Math.min(current.y0, y0);
+                current.y1 = Math.max(current.y1, y1);
+              }
+            },
+            endLine() {
+              flush();
+            }
+          });
+          flush();
+          const text = stext.asText().trim();
+          stext.destroy();
+          if (words.length > 0) {
+            return { totalPages, source: "pdf", text: text.slice(0, 20000), words: words.slice(0, 3000) };
+          }
+          const [ocr] = await db.select().from(ocrPages).where(and(eq(ocrPages.fileId, args.id), eq(ocrPages.page, pageNo)));
+          if (ocr && ocr.text.trim()) {
+            return {
+              totalPages,
+              source: "ocr",
+              text: ocr.text.slice(0, 20000),
+              words: ocr.text.split(/\s+/).filter(Boolean).slice(0, 3000).map((t) => ({ text: t, x: 0, y: 0, w: 0, h: 0 }))
+            };
+          }
+          return { totalPages, source: "none", text: "", words: [] };
+        } finally {
+          page.destroy();
+        }
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  lookupText: defineAction({
+    description: "Busca online o significado e a tradu\xE7\xE3o de um trecho selecionado (s\xF3 o trecho \xE9 enviado, s\xF3 ao tocar).",
+    request: object({
+      text: string2().trim().min(1).max(500),
+      mode: _enum(["meaning", "translate"]),
+      target: _enum(["pt", "en"]).default("pt")
+    }),
+    response: object({
+      result: string2(),
+      example: string2(),
+      detected: string2()
+    }),
+    async handler(ctx, args) {
+      const schemaOut = object({
+        result: string2(),
+        example: string2(),
+        detected: string2()
+      });
+      const prompt = args.mode === "meaning" ? `Explique em portugu\xEAs simples o significado de "${args.text}" no contexto mais comum. Se for uma palavra em outro idioma, diga tamb\xE9m a tradu\xE7\xE3o. D\xEA um exemplo curto de uso. Em "detected", diga o idioma do trecho.` : `Traduza "${args.text}" para ${args.target === "pt" ? "portugu\xEAs brasileiro" : "ingl\xEAs"}, mantendo o sentido natural. Se j\xE1 estiver nesse idioma, traduza para o outro. D\xEA um exemplo curto bil\xEDngue. Em "detected", diga o idioma original do trecho.`;
+      try {
+        return await ctx.inference.complete(prompt, { schema: schemaOut, timeout_secs: 60 });
+      } catch {
+        throw new Error("N\xE3o consegui consultar online agora. Confere a internet e tenta de novo.");
+      }
+    }
+  }),
+  listOcr: defineAction({
+    description: "Lista as p\xE1ginas j\xE1 reconhecidas no OCR de um arquivo.",
+    request: object({ fileId: number2().int().positive() }),
+    response: object({
+      pages: array(object({ page: number2(), text: string2() }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const rows = await db.select().from(ocrPages).where(eq(ocrPages.fileId, args.fileId)).orderBy(asc(ocrPages.page));
+      return { pages: rows.map((r) => ({ page: r.page, text: r.text })) };
+    }
+  }),
+  listAllOcr: defineAction({
+    description: "Lista todo o texto de OCR da biblioteca, pra montar o backup.",
+    request: object({}),
+    response: object({
+      pages: array(object({ fileId: number2(), page: number2(), text: string2() }))
+    }),
+    async handler(ctx) {
+      const db = ctx.db();
+      const rows = await db.select().from(ocrPages).orderBy(asc(ocrPages.id));
+      return { pages: rows.map((r) => ({ fileId: r.fileId, page: r.page, text: r.text })) };
+    }
+  }),
+  ocrPage: defineAction({
+    description: "Reconhece o texto de uma p\xE1gina de PDF escaneado ou de uma foto (portugu\xEAs e ingl\xEAs) e guarda em cache.",
+    request: object({
+      id: number2().int().positive(),
+      page: number2().int().positive().max(1e5).default(1),
+      dataBase64: string2().min(1),
+      imageMime: string2().max(60).optional(),
+      force: boolean2().default(false)
+    }),
+    response: object({
+      page: number2(),
+      text: string2(),
+      cached: boolean2(),
+      totalPages: number2().nullable()
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (!args.force) {
+        const [cached] = await db.select().from(ocrPages).where(and(eq(ocrPages.fileId, args.id), eq(ocrPages.page, args.page)));
+        if (cached) {
+          return { page: args.page, text: cached.text, cached: true, totalPages: row.pageCount };
+        }
+      }
+      let imageBase64 = args.dataBase64;
+      let mimeType = "image/jpeg";
+      let totalPages = row.pageCount;
+      if (row.mime === "application/pdf") {
+        const doc = openPdf(decodePdf(args.dataBase64));
+        try {
+          totalPages = doc.countPages();
+          const pageNo = Math.min(args.page, totalPages);
+          const page = doc.loadPage(pageNo - 1);
+          try {
+            const pix = page.toPixmap(Matrix.scale(2.5, 2.5), ColorSpace.DeviceRGB, false);
+            imageBase64 = Buffer.from(pix.asJPEG(85)).toString("base64");
+            pix.destroy();
+          } finally {
+            page.destroy();
+          }
+        } finally {
+          doc.destroy();
+        }
+      } else if (args.imageMime === "image/png") {
+        mimeType = "image/png";
+      }
+      let text = "";
+      try {
+        const out = await ctx.inference.complete("Transcreva exatamente todo o texto vis\xEDvel nesta imagem, em portugu\xEAs ou ingl\xEAs, mantendo as quebras de linha e a ordem de leitura. N\xE3o comente, n\xE3o resuma e n\xE3o invente: se uma palavra estiver ileg\xEDvel, escreva [ileg\xEDvel]. Se n\xE3o houver texto, devolva texto vazio.", {
+          schema: object({ text: string2() }),
+          images: [{ dataBase64: imageBase64, mimeType }],
+          timeout_secs: 180
+        });
+        text = out.text.trim().slice(0, 60000);
+      } catch {
+        throw new Error("O OCR falhou nessa p\xE1gina. Confere a internet e tenta de novo.");
+      }
+      const [existing] = await db.select().from(ocrPages).where(and(eq(ocrPages.fileId, args.id), eq(ocrPages.page, args.page)));
+      if (existing) {
+        await db.update(ocrPages).set({ text, updatedAt: new Date }).where(eq(ocrPages.id, existing.id));
+      } else {
+        await db.insert(ocrPages).values({ fileId: args.id, page: args.page, text });
+      }
+      ctx.invalidateQueries();
+      return { page: args.page, text, cached: false, totalPages };
+    }
+  }),
+  getLibraryExtras: defineAction({
+    description: "Devolve a assinatura guardada e os ajustes do leitor.",
+    request: object({}),
+    response: object({
+      signaturePngBase64: string2().nullable(),
+      readerSettings: string2().nullable()
+    }),
+    async handler(ctx) {
+      return {
+        signaturePngBase64: await getSetting(ctx, "signature_png"),
+        readerSettings: await getSetting(ctx, "reader_settings")
+      };
+    }
+  }),
+  saveSignature: defineAction({
+    description: "Guarda a assinatura desenhada, s\xF3 na biblioteca do usu\xE1rio.",
+    request: object({ pngBase64: string2().min(1).max(3000000) }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      await putSetting(ctx, "signature_png", args.pngBase64);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  deleteSignature: defineAction({
+    description: "Apaga a assinatura guardada.",
+    request: object({}),
+    response: object({ ok: boolean2() }),
+    async handler(ctx) {
+      await putSetting(ctx, "signature_png", null);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  saveReaderSettings: defineAction({
+    description: "Guarda os ajustes do leitor (p\xE1gina dupla, corte de margem e brilho).",
+    request: object({ settings: string2().max(2000) }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      await putSetting(ctx, "reader_settings", args.settings);
+      return { ok: true };
+    }
+  }),
+  restoreLibraryExtras: defineAction({
+    description: "Restaura assinatura e ajustes do leitor vindos de um backup.",
+    request: object({
+      signaturePngBase64: string2().max(3000000).nullable().default(null),
+      readerSettings: string2().max(2000).nullable().default(null)
+    }),
+    response: object({ ok: boolean2() }),
+    async handler(ctx, args) {
+      if (args.signaturePngBase64)
+        await putSetting(ctx, "signature_png", args.signaturePngBase64);
+      if (args.readerSettings)
+        await putSetting(ctx, "reader_settings", args.readerSettings);
+      ctx.invalidateQueries();
+      return { ok: true };
+    }
+  }),
+  bakePdf: defineAction({
+    description: "Gera um PDF novo com marca\xE7\xF5es achatadas, assinatura carimbada e textos de formul\xE1rio, preservando o original.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      name: string2().trim().min(1).max(200),
+      includeAnnotations: boolean2().default(false),
+      signature: object({
+        pngBase64: string2().min(1).max(3000000),
+        page: number2().int().positive().max(1e5),
+        x: number2().min(0).max(1),
+        y: number2().min(0).max(1),
+        w: number2().min(0.03).max(1),
+        h: number2().min(0.02).max(1)
+      }).nullable().default(null),
+      texts: array(object({
+        page: number2().int().positive().max(1e5),
+        text: string2().trim().min(1).max(500),
+        x: number2().min(0).max(1),
+        y: number2().min(0).max(1),
+        w: number2().min(0.05).max(1),
+        size: number2().min(8).max(48).default(14)
+      })).max(50).default([])
+    }),
+    response: object({ file: fileShape }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Isso s\xF3 funciona em PDF.");
+      const doc = openPdfDocument(decodePdf(args.dataBase64));
+      try {
+        const total = doc.countPages();
+        const byPage = new Map;
+        if (args.includeAnnotations) {
+          const rows = await db.select().from(annotations).where(eq(annotations.fileId, args.id)).orderBy(asc(annotations.id));
+          for (const r of rows) {
+            const list = byPage.get(r.page) ?? [];
+            list.push(r);
+            byPage.set(r.page, list);
+          }
+        }
+        const pagesTouched = new Set([
+          ...byPage.keys(),
+          ...args.signature ? [args.signature.page] : [],
+          ...args.texts.map((t) => t.page)
+        ]);
+        for (const pageNo of pagesTouched) {
+          if (pageNo < 1 || pageNo > total)
+            continue;
+          const page = doc.loadPage(pageNo - 1);
+          try {
+            const bounds = page.getBounds();
+            const ox = bounds[0];
+            const oy = bounds[1];
+            const pw = bounds[2] - bounds[0];
+            const ph = bounds[3] - bounds[1];
+            const X = (v) => ox + v * pw;
+            const Y = (v) => oy + v * ph;
+            for (const ann of byPage.get(pageNo) ?? []) {
+              const shape = annotationToShape(ann);
+              if (shape.points.length === 0)
+                continue;
+              const color = hexToRgb(shape.color);
+              if (shape.kind === "draw") {
+                const ink = page.createAnnotation("Ink");
+                ink.setInkList([shape.points.map((pt) => [X(pt.x), Y(pt.y)])]);
+                ink.setColor(color);
+                ink.setBorderWidth(Math.max(1, shape.width * pw));
+                ink.update();
+              } else {
+                const a = shape.points[0] ?? { x: 0, y: 0 };
+                const b = shape.points[shape.points.length - 1] ?? a;
+                const x0 = X(Math.min(a.x, b.x));
+                const x1 = X(Math.max(a.x, b.x));
+                const y0 = Y(Math.min(a.y, b.y));
+                const y1 = Math.max(Y(Math.max(a.y, b.y)), y0 + 4);
+                const annot = page.createAnnotation(shape.kind === "highlight" ? "Highlight" : "Underline");
+                annot.setQuadPoints([[x0, y0, x1, y0, x0, y1, x1, y1]]);
+                annot.setColor(color);
+                if (shape.kind === "highlight")
+                  annot.setOpacity(0.45);
+                annot.update();
+              }
+            }
+            if (args.signature && args.signature.page === pageNo) {
+              const sig = args.signature;
+              const srcImage = new Image(new Uint8Array(Buffer.from(sig.pngBase64, "base64")));
+              const srcPix = srcImage.toPixmap();
+              const sw = srcPix.getWidth();
+              const sh = srcPix.getHeight();
+              const sn = srcPix.getNumberOfComponents();
+              const sStride = srcPix.getStride();
+              const sPx = srcPix.getPixels();
+              const rgbPix = new Pixmap(ColorSpace.DeviceRGB, [0, 0, sw, sh], false);
+              rgbPix.clear(255);
+              const rPx = rgbPix.getPixels();
+              const rStride = rgbPix.getStride();
+              for (let y = 0;y < sh; y++) {
+                for (let x = 0;x < sw; x++) {
+                  const i = y * sStride + x * sn;
+                  const j = y * rStride + x * 3;
+                  const alpha = sn >= 4 ? (sPx[i + 3] ?? 255) / 255 : 1;
+                  for (let c = 0;c < 3; c++) {
+                    const v = sPx[i + c] ?? 255;
+                    rPx[j + c] = Math.round(v * alpha + 255 * (1 - alpha));
+                  }
+                }
+              }
+              const image = new Image(rgbPix);
+              srcPix.destroy();
+              srcImage.destroy();
+              const stamp = page.createAnnotation("Stamp");
+              stamp.setRect([X(sig.x), Y(sig.y), X(sig.x + sig.w), Y(sig.y + sig.h)]);
+              stamp.setStampImage(image);
+              stamp.update();
+              image.destroy();
+              rgbPix.destroy();
+            }
+            for (const t of args.texts.filter((x) => x.page === pageNo)) {
+              const ft = page.createAnnotation("FreeText");
+              const height = Math.max(24, t.size * 2.2);
+              ft.setRect([X(t.x), Y(t.y), X(Math.min(1, t.x + t.w)), Y(t.y) + height]);
+              ft.setContents(t.text);
+              ft.setDefaultAppearance("Helv", t.size, [0, 0, 0]);
+              ft.update();
+            }
+            page.update();
+          } finally {
+            page.destroy();
+          }
+        }
+        doc.bake(true, true);
+        const bytes = savePdfBytes(doc, "compress,garbage=4");
+        const name = /\.pdf$/i.test(args.name) ? args.name : `${args.name}.pdf`;
+        const created = await storeFile(ctx, name, "application/pdf", bytes);
+        ctx.invalidateQueries();
+        return { file: await toShape(ctx, created) };
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  protectPdf: defineAction({
+    description: "Gera uma c\xF3pia do PDF protegida com senha, preservando o original.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      password: string2().min(4).max(100)
+    }),
+    response: object({ file: fileShape }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Senha s\xF3 d\xE1 pra p\xF4r em PDF.");
+      const doc = openPdfDocument(decodePdf(args.dataBase64));
+      try {
+        if (doc.needsPassword()) {
+          throw new Error("Esse PDF j\xE1 tem senha. Tira a senha primeiro, com a senha certa.");
+        }
+        const esc = args.password.replace(/\\/g, "\\\\").replace(/,/g, "\\,");
+        const bytes = savePdfBytes(doc, `compress,encrypt=aes-256,user-password=${esc},owner-password=${esc}`);
+        const check = Document.openDocument(bytes, "application/pdf");
+        const ok = check.needsPassword() && check.authenticatePassword(args.password) !== 0;
+        check.destroy();
+        if (!ok)
+          throw new Error("N\xE3o consegui proteger esse PDF. Tenta de novo.");
+        const base = row.name.replace(/\.pdf$/i, "");
+        const created = await storeFile(ctx, `${base} (protegido).pdf`, "application/pdf", bytes);
+        ctx.invalidateQueries();
+        return { file: await toShape(ctx, created) };
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  unprotectPdf: defineAction({
+    description: "Gera uma c\xF3pia sem senha, s\xF3 se a senha informada for a certa. Nunca quebra senha desconhecida.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      password: string2().min(1).max(100)
+    }),
+    response: object({ file: fileShape }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Isso s\xF3 funciona em PDF.");
+      const doc = openPdfDocument(decodePdf(args.dataBase64));
+      try {
+        if (!doc.needsPassword()) {
+          throw new Error("Esse PDF n\xE3o tem senha de abertura.");
+        }
+        if (doc.authenticatePassword(args.password) === 0) {
+          throw new Error("Senha errada. S\xF3 tiro a senha com a senha certa, que tu sabe.");
+        }
+        const bytes = savePdfBytes(doc, "compress,encrypt=none");
+        const check = Document.openDocument(bytes, "application/pdf");
+        const ok = !check.needsPassword() && check.countPages() > 0;
+        check.destroy();
+        if (!ok)
+          throw new Error("N\xE3o consegui tirar a senha. Tenta de novo.");
+        const base = row.name.replace(/\.pdf$/i, "").replace(/ \(protegido\)$/i, "");
+        const created = await storeFile(ctx, `${base} (sem senha).pdf`, "application/pdf", bytes);
+        ctx.invalidateQueries();
+        return { file: await toShape(ctx, created) };
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  compressPdf: defineAction({
+    description: "Comprime o PDF numa c\xF3pia nova e devolve o tamanho antes e depois. Forte vira imagem e perde a busca.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      level: _enum(["leve", "forte"]).default("leve")
+    }),
+    response: object({
+      file: fileShape,
+      beforeBytes: number2(),
+      afterBytes: number2()
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Comprimir assim s\xF3 funciona em PDF.");
+      const source = decodePdf(args.dataBase64);
+      let bytes;
+      if (args.level === "leve") {
+        const doc = openPdfDocument(source);
+        try {
+          if (doc.needsPassword())
+            throw new Error("Esse PDF tem senha. Tira a senha primeiro.");
+          bytes = savePdfBytes(doc, "compress,garbage=deduplicate,compress-images,compress-fonts");
+        } finally {
+          doc.destroy();
+        }
+      } else {
+        const doc = openPdf(source);
+        const out = new PDFDocument;
+        try {
+          if (doc.needsPassword())
+            throw new Error("Esse PDF tem senha. Tira a senha primeiro.");
+          const total = Math.min(doc.countPages(), 300);
+          for (let i = 0;i < total; i++) {
+            const page = doc.loadPage(i);
+            try {
+              const bounds = page.getBounds();
+              const pix = page.toPixmap(Matrix.scale(1.6, 1.6), ColorSpace.DeviceRGB, false);
+              const jpeg = new Uint8Array(pix.asJPEG(62));
+              const w = pix.getWidth();
+              const h = pix.getHeight();
+              pix.destroy();
+              const image = new Image(jpeg);
+              const imgObj = out.addImage(image);
+              image.destroy();
+              const pw = bounds[2] - bounds[0];
+              const ph = bounds[3] - bounds[1];
+              const content = `q ${pw} 0 0 ${ph} 0 0 cm /Im0 Do Q`;
+              const pageObj = out.addPage([0, 0, pw, ph], 0, { XObject: { Im0: imgObj } }, content);
+              out.insertPage(-1, pageObj);
+            } finally {
+              page.destroy();
+            }
+          }
+          bytes = savePdfBytes(out, "compress,garbage=4");
+        } finally {
+          out.destroy();
+          doc.destroy();
+        }
+      }
+      if (bytes.byteLength >= source.byteLength) {
+        const kb = (n) => n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
+        throw new Error(`N\xE3o diminuiu nesse n\xEDvel (${kb(source.byteLength)} viraria ${kb(bytes.byteLength)}), ent\xE3o n\xE3o guardei c\xF3pia nenhuma. Esse PDF j\xE1 est\xE1 enxuto${args.level === "forte" ? " \u2014 tenta o n\xEDvel leve" : ""}.`);
+      }
+      const base = row.name.replace(/\.pdf$/i, "");
+      const created = await storeFile(ctx, `${base} (comprimido).pdf`, "application/pdf", bytes);
+      ctx.invalidateQueries();
+      return { file: await toShape(ctx, created), beforeBytes: source.byteLength, afterBytes: bytes.byteLength };
+    }
+  }),
+  splitPdf: defineAction({
+    description: "Divide um PDF guardado em arquivos separados, por intervalos de p\xE1ginas ou p\xE1gina a p\xE1gina, guardando cada parte na biblioteca sem mexer no original.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1),
+      mode: _enum(["ranges", "each"]),
+      ranges: array(object({
+        from: number2().int().positive().max(1e5),
+        to: number2().int().positive().max(1e5)
+      })).max(60).default([])
+    }),
+    response: object({ files: array(fileShape), totalPages: number2() }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Dividir assim s\xF3 funciona em PDF.");
+      const src = openPdfDocument(decodePdf(args.dataBase64));
+      try {
+        if (src.needsPassword()) {
+          throw new Error("Esse PDF tem senha. Tira a senha primeiro, com a senha certa.");
+        }
+        const totalPages = src.countPages();
+        if (totalPages < 2)
+          throw new Error("Esse PDF s\xF3 tem uma p\xE1gina, n\xE3o tem o que dividir.");
+        let parts;
+        if (args.mode === "each") {
+          if (totalPages > 200) {
+            throw new Error(`P\xE1gina a p\xE1gina criaria ${totalPages} arquivos. O limite \xE9 200 \u2014 usa intervalos ou blocos de p\xE1ginas.`);
+          }
+          parts = Array.from({ length: totalPages }, (_, i) => ({ from: i + 1, to: i + 1 }));
+        } else {
+          if (!args.ranges.length)
+            throw new Error("Escolhe pelo menos um intervalo de p\xE1ginas.");
+          parts = args.ranges.map((r) => {
+            if (r.to < r.from) {
+              throw new Error(`Intervalo ${r.from}-${r.to} est\xE1 invertido. A primeira p\xE1gina tem que ser menor.`);
+            }
+            if (r.from > totalPages) {
+              throw new Error(`A p\xE1gina ${r.from} n\xE3o existe: esse PDF tem ${totalPages} p\xE1ginas.`);
+            }
+            return { from: r.from, to: Math.min(r.to, totalPages) };
+          });
+        }
+        const base = row.name.replace(/\.pdf$/i, "");
+        const created = [];
+        for (const part of parts) {
+          const out = new PDFDocument;
+          try {
+            for (let p = part.from;p <= part.to; p++)
+              out.graftPage(-1, src, p - 1);
+            const bytes = savePdfBytes(out, "compress");
+            const label = part.from === part.to ? `p\xE1gina ${part.from}` : `p\xE1ginas ${part.from}-${part.to}`;
+            created.push(await storeFile(ctx, `${base} - ${label}.pdf`, "application/pdf", bytes, {
+              folder: row.folder
+            }));
+          } finally {
+            out.destroy();
+          }
+        }
+        ctx.invalidateQueries();
+        return {
+          files: await Promise.all(created.map((r) => toShape(ctx, r))),
+          totalPages
+        };
+      } finally {
+        src.destroy();
+      }
+    }
+  }),
+  annotationTexts: defineAction({
+    description: "L\xEA o texto que ficou debaixo de cada grifo e sublinhado, pra montar o resumo das anota\xE7\xF5es com o trecho citado.",
+    request: object({
+      id: number2().int().positive(),
+      dataBase64: string2().min(1)
+    }),
+    response: object({
+      items: array(object({
+        id: number2(),
+        page: number2(),
+        kind: _enum(["highlight", "underline", "draw"]),
+        text: string2()
+      }))
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db();
+      const [row] = await db.select().from(files).where(eq(files.id, args.id));
+      if (!row)
+        throw new Error("Arquivo n\xE3o encontrado.");
+      if (row.mime !== "application/pdf")
+        throw new Error("Isso s\xF3 funciona em PDF.");
+      const annRows = await db.select().from(annotations).where(eq(annotations.fileId, args.id)).orderBy(asc(annotations.page), asc(annotations.id)).limit(2000);
+      const doc = openPdf(decodePdf(args.dataBase64));
+      try {
+        const totalPages = doc.countPages();
+        const byPage = new Map;
+        for (const ann of annRows) {
+          const list = byPage.get(ann.page) ?? [];
+          list.push(ann);
+          byPage.set(ann.page, list);
+        }
+        const textById = new Map;
+        for (const [pageNo, anns] of byPage) {
+          const wanted = anns.filter((a) => a.kind !== "draw");
+          if (!wanted.length || pageNo < 1 || pageNo > totalPages)
+            continue;
+          const page = doc.loadPage(pageNo - 1);
+          try {
+            const bounds = page.getBounds();
+            const pw = bounds[2] - bounds[0] || 1;
+            const ph = bounds[3] - bounds[1] || 1;
+            const boxes = wanted.map((ann) => {
+              const { points } = annotationToShape(ann);
+              const xs = points.map((p) => p.x);
+              const ys = points.map((p) => p.y);
+              return {
+                id: ann.id,
+                x0: Math.min(...xs, 1),
+                x1: Math.max(...xs, 0),
+                y0: Math.min(...ys, 1) - 0.012,
+                y1: Math.max(...ys, 0) + 0.012,
+                chars: []
+              };
+            });
+            const stext = page.toStructuredText();
+            stext.walk({
+              onChar(c, _origin, _font, _size, quad) {
+                const cx = ((quad[0] + quad[2] + quad[4] + quad[6]) / 4 - bounds[0]) / pw;
+                const cy = ((quad[1] + quad[3] + quad[5] + quad[7]) / 4 - bounds[1]) / ph;
+                for (const box of boxes) {
+                  if (cx >= box.x0 - 0.004 && cx <= box.x1 + 0.004 && cy >= box.y0 && cy <= box.y1) {
+                    box.chars.push(c);
+                  }
+                }
+              },
+              endLine() {
+                for (const box of boxes) {
+                  if (box.chars.length && box.chars[box.chars.length - 1] !== " ") {
+                    box.chars.push(" ");
+                  }
+                }
+              }
+            });
+            stext.destroy();
+            for (const box of boxes) {
+              textById.set(box.id, box.chars.join("").replace(/\s+/g, " ").trim().slice(0, 2000));
+            }
+          } finally {
+            page.destroy();
+          }
+        }
+        return {
+          items: annRows.map((ann) => ({
+            id: ann.id,
+            page: ann.page,
+            kind: ann.kind,
+            text: textById.get(ann.id) ?? ""
+          }))
+        };
+      } finally {
+        doc.destroy();
+      }
+    }
+  }),
+  traduzirInterface: defineAction({
+    description: "Traduz textos da interface do portugu\xEAs pro idioma escolhido, em lote e com cache, pra interface inteira mudar de idioma.",
+    request: object({
+      lang: _enum(["en", "es", "ja", "de", "fr", "zh", "ko", "hi", "ru"]),
+      textos: array(string2().min(1).max(700)).min(1).max(40)
+    }),
+    response: object({ ok: boolean2(), traducoes: array(string2()) }),
+    async handler(ctx, args) {
+      const nomes = {
+        en: "ingl\xEAs",
+        es: "espanhol",
+        ja: "japon\xEAs",
+        de: "alem\xE3o",
+        fr: "franc\xEAs",
+        zh: "chin\xEAs simplificado",
+        ko: "coreano",
+        hi: "hindi",
+        ru: "russo"
+      };
+      const chave = `traducoes_interface_${args.lang}`;
+      let cache = {};
+      try {
+        const bruto = JSON.parse(await getSetting(ctx, chave) ?? "{}");
+        if (bruto && typeof bruto === "object" && !Array.isArray(bruto)) {
+          cache = bruto;
+        }
+      } catch {
+        cache = {};
+      }
+      const faltando = [...new Set(args.textos.filter((t) => !cache[t]))];
+      if (faltando.length) {
+        try {
+          const out = await ctx.inference.complete(`Traduza cada texto de interface de app abaixo, do portugu\xEAs brasileiro para ${nomes[args.lang]}, de forma curta e natural, como r\xF3tulo de bot\xE3o/menu de um leitor de PDF. Mantenha n\xFAmeros, s\xEDmbolos, retic\xEAncias e nomes pr\xF3prios (Mestre, NakSource, PDF, OCR, JPG, PNG) exatamente como est\xE3o. Devolva as tradu\xE7\xF5es na mesma ordem e quantidade dos textos, sem coment\xE1rios.
+
+Textos:
+${faltando.map((t, i) => `${i + 1}. ${JSON.stringify(t)}`).join(`
+`)}`, { schema: object({ traducoes: array(string2()) }), timeout_secs: 90 });
+          if (out.traducoes.length === faltando.length) {
+            faltando.forEach((t, i) => {
+              const traducao = out.traducoes[i]?.trim();
+              if (traducao)
+                cache[t] = traducao.slice(0, 900);
+            });
+            const entradas = Object.entries(cache);
+            const enxuto = entradas.length > 4000 ? Object.fromEntries(entradas.slice(-4000)) : cache;
+            await putSetting(ctx, chave, JSON.stringify(enxuto)).catch(() => {
+              return;
+            });
+          }
+        } catch {
+          return { ok: false, traducoes: args.textos.map((t) => cache[t] ?? t) };
+        }
+      }
+      return { ok: true, traducoes: args.textos.map((t) => cache[t] ?? t) };
     }
   })
 };

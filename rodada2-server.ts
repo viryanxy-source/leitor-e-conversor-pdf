@@ -476,5 +476,7 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
       return json({ error: msg }, err?.code === "SENHA_NECESSARIA" ? 401 : 400);
     }
   }
-  return handle;
+  // v1.9: o OCR local também serve a ação ocrPage do app novo
+  // (ctx.inference do standalone), além dos endpoints /r2 antigos.
+  return { handle, ocrRecognize };
 }
