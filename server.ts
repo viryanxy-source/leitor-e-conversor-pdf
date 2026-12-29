@@ -128,7 +128,7 @@ const server = Bun.serve({
   port: PORT, hostname: "0.0.0.0",
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname === "/health") return Response.json({ ok: true, app: "leitor-e-conversor-pdf", rodada: 3, actions: Object.keys(Actions) });
+    if (url.pathname === "/health") return Response.json({ ok: true, app: "leitor-e-conversor-pdf", rodada: "acabamento", versao: "1.8", actions: Object.keys(Actions) });
     if (url.pathname.startsWith("/r2/")) { const r = await serialized(() => handleRodada2(req, url)); if (r) return r; }
     if (url.pathname === "/actions" && req.method === "POST") {
       return serialized(async () => {
@@ -161,7 +161,21 @@ const server = Bun.serve({
     const file = Bun.file(CLIENT_DIR + path);
     if (await file.exists()) {
       const ext = path.slice(path.lastIndexOf("."));
-      return new Response(file, { headers: { "content-type": MIME[ext] || "application/octet-stream" } });
+      const headers: Record<string,string> = { "content-type": MIME[ext] || "application/octet-stream" };
+      // Overlays e index mudam a cada rodada: nunca servir versão velha do cache.
+      // Assets com hash no nome podem cachear forte.
+      headers["cache-control"] = path.startsWith("/assets/")
+        ? "public, max-age=31536000, immutable"
+        : "no-cache";
+      // Texto (JS/CSS/HTML) vai gzipado: o dicionário de idiomas encolhe ~3x.
+      if ([".js", ".css", ".html"].includes(ext)
+          && (req.headers.get("accept-encoding") || "").includes("gzip")) {
+        const gz = Bun.gzipSync(new Uint8Array(await file.arrayBuffer()));
+        headers["content-encoding"] = "gzip";
+        headers["vary"] = "accept-encoding";
+        return new Response(gz, { headers });
+      }
+      return new Response(file, { headers });
     }
     return new Response("not found", { status: 404 });
   },

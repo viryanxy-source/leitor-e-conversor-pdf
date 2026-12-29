@@ -107,7 +107,7 @@
       });
     } catch (e) {
       state.pageImg = null;
-      status(/senha/i.test(e.message) ? "Esse PDF tem senha. Use a aba Proteger pra gerar uma cópia sem senha (com a senha que você sabe)." : e.message);
+      status(/senha/i.test(e.message) ? "Esse PDF tem senha. Use Proteger pra gerar uma cópia sem senha (com a senha que você sabe)." : e.message);
     }
     var lbl = $("#r2-pagelbl");
     if (lbl) lbl.textContent = state.page + " / " + state.totalPages;
@@ -140,7 +140,7 @@
   }
 
   /* ---------- desenho / marcações (9) ---------- */
-  function pageItems() { return state.annotations[state.page] || []; }
+  function pageItems() { var it = state.annotations[state.page]; return Array.isArray(it) ? it : []; }
   async function saveAnnotations() {
     if (!state.file) return;
     await r2("/r2/annotations", { fileId: state.file.id, page: state.page, items: pageItems() });
@@ -242,7 +242,7 @@
 
   /* ---------- telas das abas ---------- */
   function pageWrapHTML(extra) {
-    if (!state.file) return '<p class="r2-note">Nenhum PDF na biblioteca ainda. Importe um na aba Importar ou pelo botão + da tela principal.</p>';
+    if (!state.file) return '<p class="r2-note">Nenhum PDF na biblioteca ainda. Importe em Importar ou pelo botão + da tela principal.</p>';
     if (!state.pageImg) return '<p class="r2-note">Não consegui mostrar esta página (pode ter senha ou estar corrompida).</p>';
     var bright = "filter:" + pageFilter();
     var imgs = state.settings.double && state.pageImg2
@@ -457,7 +457,7 @@
       var data = await api("extractText", { id: state.file.id, dataBase64: await fileBytes(), fromPage: state.page, maxPages: 1 });
       var text = (data.pages && data.pages[0] && data.pages[0].text) || "";
       if (!text.trim() && state.ocr[state.page]) text = state.ocr[state.page];
-      ta.value = text.trim() ? text : "(Esta página não tem texto embutido. Use a aba OCR pra reconhecer.)";
+      ta.value = text.trim() ? text : "(Esta página não tem texto embutido. Use OCR pra reconhecer.)";
     } catch (e) { ta.value = state.ocr[state.page] || ("Não deu pra ler o texto: " + e.message); }
   }
   function selectedText() {
@@ -494,9 +494,12 @@
       '<div class="r2-card"><h3>Comprimir</h3>' +
       '<p class="r2-note">Tamanho atual: ' + (state.file ? fmtSize(state.file.size) : "?") + ". Gera uma cópia menor, mantendo a leitura. PDF já otimizado pode quase não diminuir.</p>" +
       '<button class="r2-btn" id="r2-compress">Comprimir e salvar cópia</button>' +
-      '<div id="r2-compressresult" class="r2-status"></div></div>' +
-      '<div class="r2-card"><h3>Backup completo (rodada 1 + 2)</h3>' +
-      '<p class="r2-note">Exporta marcações, assinatura, OCR e ajustes junto. Backup antigo da rodada 1 continua importável na tela principal.</p>' +
+      '<div id="r2-compressresult" class="r2-status"></div></div>';
+  }
+
+  function tabBackup() {
+    return '<div class="r2-card"><h3>Backup dos extras</h3>' +
+      '<p class="r2-note">Exporta marcações, assinatura, OCR e ajustes num arquivo JSON. O backup da biblioteca (arquivos e marcadores) fica na tela principal, nos três pontinhos. Backup antigo, sem extras, importa lá.</p>' +
       '<div class="r2-row"><button class="r2-btn ghost" id="r2-backupexport">Exportar extras (JSON)</button>' +
       '<button class="r2-btn ghost" id="r2-backupimportbtn">Importar extras</button>' +
       '<input type="file" id="r2-backupfile" accept="application/json" style="display:none"></div></div>';
@@ -589,7 +592,7 @@
       lines.push("");
     }
     if (!marks.length && !pages.length)
-      lines.push("Nenhum marcador ou grifo neste documento ainda. Marque na aba Marcar e volte aqui.");
+      lines.push("Nenhum marcador ou grifo neste documento ainda. Marque em Marcar e volte aqui.");
     return lines.join("\n");
   }
 
@@ -655,7 +658,7 @@
   var TABS = [["marcar", "✏️ Marcar"], ["sumario", "☰ Sumário"], ["assinar", "✍️ Assinar"],
     ["ocr", "🔎 OCR"], ["texto", "Aa Texto"], ["pagina", "📖 Página"],
     ["dividir", "✂️ Dividir"], ["resumo", "📝 Resumo"], ["comparar", "⚖️ Comparar"],
-    ["proteger", "🔒 Proteger"], ["importar", "📥 Importar"]];
+    ["proteger", "🔒 Proteger"], ["importar", "📥 Importar"], ["backup", "🗄️ Backup"]];
 
   function render() {
     var body = $("#r2-body"); if (!body) return;
@@ -666,7 +669,7 @@
     if (lbl) lbl.textContent = state.page + " / " + state.totalPages;
     var html = { marcar: tabMarcar, sumario: tabSumario, assinar: tabAssinar, ocr: tabOcr,
       texto: tabTexto, pagina: tabPagina, dividir: tabDividir, resumo: tabResumo,
-      comparar: tabComparar, proteger: tabProteger, importar: tabImportar }[state.tab]();
+      comparar: tabComparar, proteger: tabProteger, importar: tabImportar, backup: tabBackup }[state.tab]();
     body.innerHTML = html + '<div id="r2-status" class="r2-status"></div>';
     bindTab();
     var img = $("#r2-pagewrap img.page");
@@ -876,7 +879,8 @@
       try {
         var data = JSON.parse(await f.text());
         var res = await r2("/r2/backup-import", { data: data.rodada2 ? data : (data.extras || data) });
-        status("Extras importados: " + res.imported + " item(ns).");
+        if (res.semExtras || !res.imported) status("Esse arquivo não tem extras (backup antigo da biblioteca importa na tela principal).");
+        else status("Extras importados: " + res.imported + " item(ns)." + (res.skipped ? " " + res.skipped + " pulado(s) por não achar o arquivo na biblioteca." : ""));
         if (state.file) await selectFile(state.file.id, true);
       } catch (err) { status("Importação falhou: " + err.message); }
     });

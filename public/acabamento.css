@@ -1,0 +1,107 @@
+/* Acabamento — Leitor e Conversor PDF.
+   Menus em camadas no painel de extras, tema do painel seguindo o tema do
+   app (preto padrão / claro / sépia) e animações leves. Sem biblioteca nova. */
+
+/* As 11 abas planas somem: quem navega é a lista em camadas do acabamento.js.
+   Os botões continuam no DOM (o rodada2.js usa eles pra trocar de aba). */
+#r2-tabs { display: none !important; }
+
+/* Painel segue o tema do app, não o do sistema. Preto é o padrão. */
+html[data-theme="preto"] #r2-panel,
+html:not([data-theme]) #r2-panel { background: #101010; color: #f5f5f5; }
+html[data-theme="preto"] #r2-panel .r2-card,
+html:not([data-theme]) #r2-panel .r2-card { background: #1a1a1a; border-color: #2c2c2c; }
+html[data-theme="preto"] #r2-panel select,
+html[data-theme="preto"] #r2-panel input,
+html[data-theme="preto"] #r2-panel textarea,
+html:not([data-theme]) #r2-panel select,
+html:not([data-theme]) #r2-panel input,
+html:not([data-theme]) #r2-panel textarea { background: #1a1a1a; color: #f5f5f5; border-color: #3a3a3a; }
+html[data-theme="preto"] #r2-panel .r2-btn,
+html:not([data-theme]) #r2-panel .r2-btn { background: #fff; color: #000; border-color: #fff; }
+html[data-theme="preto"] #r2-panel .r2-btn.ghost,
+html:not([data-theme]) #r2-panel .r2-btn.ghost { background: transparent; color: inherit; border-color: #555; }
+html[data-theme="preto"] #r2-panel .r2-chip.on,
+html:not([data-theme]) #r2-panel .r2-chip.on { background: #fff; color: #000; border-color: #fff; }
+html[data-theme="preto"] #r2-panel .r2-outline-item,
+html:not([data-theme]) #r2-panel .r2-outline-item { border-bottom-color: #2c2c2c; }
+html[data-theme="preto"] #r2-panel .r2-progress,
+html:not([data-theme]) #r2-panel .r2-progress { background: #333; }
+html[data-theme="preto"] #r2-panel .r2-progress i,
+html:not([data-theme]) #r2-panel .r2-progress i { background: #fff; }
+html[data-theme="preto"] #r2-close,
+html:not([data-theme]) #r2-close { border-color: #444; }
+html[data-theme="preto"] .r2-pager button,
+html:not([data-theme]) .r2-pager button { border-color: #444; }
+
+html[data-theme="claro"] #r2-panel { background: #fff; color: #111; }
+html[data-theme="claro"] #r2-panel .r2-card { background: #fafafa; border-color: #e2e2e2; }
+html[data-theme="claro"] #r2-panel select,
+html[data-theme="claro"] #r2-panel input,
+html[data-theme="claro"] #r2-panel textarea { background: #fff; color: #111; border-color: #ccc; }
+
+html[data-theme="sepia"] #r2-panel { background: #fbf1dc; color: #33240f; }
+html[data-theme="sepia"] #r2-panel .r2-card { background: #f6e8cb; border-color: #d8bf96; }
+html[data-theme="sepia"] #r2-panel select,
+html[data-theme="sepia"] #r2-panel input,
+html[data-theme="sepia"] #r2-panel textarea { background: #fbf1dc; color: #33240f; border-color: #d8bf96; }
+html[data-theme="sepia"] #r2-panel .r2-btn { background: #6e451a; color: #fff6e3; border-color: #6e451a; }
+html[data-theme="sepia"] #r2-panel .r2-btn.ghost { background: transparent; color: inherit; border-color: #b99c66; }
+html[data-theme="sepia"] #r2-panel .r2-chip.on { background: #6e451a; color: #fff6e3; border-color: #6e451a; }
+
+/* Abertura do painel: sobe suave. */
+#r2-sheet.open #r2-panel { animation: acab-sobe .28s cubic-bezier(.2,.9,.25,1); }
+@keyframes acab-sobe { from { transform: translateY(48px); opacity: .4; } to { transform: none; opacity: 1; } }
+
+/* Troca de grupo/função: desliza de leve (direção muda ao voltar). */
+#r2-body.acab-entra { animation: acab-entra .22s ease-out; }
+#r2-body.acab-volta { animation: acab-volta .22s ease-out; }
+@keyframes acab-entra { from { transform: translateX(18px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes acab-volta { from { transform: translateX(-18px); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  #r2-sheet.open #r2-panel, #r2-body.acab-entra, #r2-body.acab-volta, .acab-item { animation: none !important; }
+}
+
+/* Botão voltar (só ícone) no cabeçalho do painel. */
+#acab-back { width: 40px; height: 40px; border-radius: 50%; border: 1px solid #8886;
+  background: transparent; color: inherit; font-size: 19px; cursor: pointer; flex: 0 0 auto;
+  display: none; align-items: center; justify-content: center; }
+#acab-back.mostra { display: flex; }
+#acab-back:active { transform: scale(.94); }
+
+/* Lista em camadas: grupos e funções, nome curto + ícone, sem descrição. */
+.acab-list { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+.acab-item { display: flex; align-items: center; gap: 14px; width: 100%; text-align: left;
+  min-height: 58px; padding: 12px 16px; border-radius: 16px; cursor: pointer;
+  border: 1px solid #8884; background: #8881; color: inherit;
+  font: inherit; font-size: 16px; font-weight: 600;
+  animation: acab-item .3s ease-out both; }
+.acab-item:active { transform: scale(.985); }
+.acab-item .acab-ico { font-size: 21px; width: 28px; text-align: center; flex: 0 0 auto; }
+.acab-item .acab-nome { flex: 1; min-width: 0; }
+.acab-item .acab-seta { opacity: .45; font-size: 19px; flex: 0 0 auto; }
+.acab-item .acab-check { opacity: 0; font-size: 17px; flex: 0 0 auto; }
+.acab-item.on .acab-check { opacity: 1; }
+@keyframes acab-item { from { transform: translateY(10px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* Configurações: tema em chips, idioma em lista, sobre simples. */
+.acab-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+.acab-chip { min-height: 46px; padding: 0 18px; border-radius: 999px; cursor: pointer;
+  border: 1px solid #8887; background: transparent; color: inherit; font: inherit; font-size: 15px; }
+.acab-chip.on { background: #111; color: #fff; border-color: #111; }
+html[data-theme="preto"] .acab-chip.on, html:not([data-theme]) .acab-chip.on { background: #fff; color: #000; border-color: #fff; }
+html[data-theme="sepia"] .acab-chip.on { background: #6e451a; color: #fff6e3; border-color: #6e451a; }
+.acab-sobre { text-align: center; padding: 18px 8px 6px; }
+.acab-sobre .acab-app { font-size: 19px; font-weight: 800; margin-bottom: 6px; }
+.acab-sobre p { margin: 6px 0; font-size: 14px; opacity: .85; }
+.acab-sobre .acab-links { display: flex; gap: 10px; justify-content: center; margin-top: 16px; flex-wrap: wrap; }
+.acab-sobre .acab-links a { min-height: 44px; display: inline-flex; align-items: center;
+  padding: 0 16px; border-radius: 999px; border: 1px solid #8887; color: inherit;
+  text-decoration: none; font-size: 14px; font-weight: 600; }
+
+/* Carregando básico: círculo + "Carregando". */
+.acab-loading { display: flex; align-items: center; gap: 10px; justify-content: center;
+  padding: 26px 0; font-size: 15px; opacity: .85; }
+.acab-loading i { width: 22px; height: 22px; border-radius: 50%; flex: 0 0 auto;
+  border: 3px solid #8885; border-top-color: currentColor; animation: acab-gira .8s linear infinite; }
+@keyframes acab-gira { to { transform: rotate(360deg); } }

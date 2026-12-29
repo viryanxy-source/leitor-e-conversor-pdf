@@ -154,9 +154,22 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
   }
 
   function openPdf(bytes: Uint8Array, password?: string) {
-    const doc = new mupdf.PDFDocument(bytes);
+    let doc: any;
+    try {
+      doc = new mupdf.PDFDocument(bytes);
+      // Força a leitura da estrutura: PDF inválido só falha aqui, não no construtor.
+      doc.countPages();
+    } catch {
+      try { doc?.destroy(); } catch {}
+      throw new Error("Não consegui abrir esse PDF. Ele pode estar corrompido ou com senha.");
+    }
     if (doc.needsPassword()) {
-      if (!password) { doc.destroy(); throw new Error("SENHA_NECESSARIA"); }
+      if (!password) {
+        doc.destroy();
+        const err: any = new Error("Esse PDF tem senha. Use Proteger pra gerar uma cópia sem senha (com a senha que você sabe).");
+        err.code = "SENHA_NECESSARIA";
+        throw err;
+      }
       if (!doc.authenticatePassword(password)) { doc.destroy(); throw new Error("Senha incorreta."); }
     }
     return doc;
@@ -176,20 +189,27 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
           const kvObj: any = {};
           for (const r of kv.rows) { try { kvObj[String(r.key)] = JSON.parse(String(r.value)); } catch { kvObj[String(r.key)] = String(r.value); } }
           return json({
-            annotations: ann.rows.map((r: any) => ({ page: Number(r.page), items: JSON.parse(String(r.items)) })),
+            annotations: ann.rows.map((r: any) => {
+              let items: any = [];
+              try { items = JSON.parse(String(r.items)); } catch {}
+              return { page: Number(r.page), items: Array.isArray(items) ? items : [] };
+            }),
             ocr: ocr.rows.map((r: any) => ({ page: Number(r.page), text: String(r.text) })),
             kv: kvObj,
           });
         }
         case "/r2/annotations": {
           const { fileId, page, items } = body;
+          if (!Number.isFinite(Number(fileId)) || !Number.isFinite(Number(page)) || !Array.isArray(items))
+            throw new Error("Marcações inválidas.");
           await client.execute({
             sql: "INSERT INTO r2_annotations (file_id,page,items,updated_at) VALUES (?,?,?,?) ON CONFLICT(file_id,page) DO UPDATE SET items=excluded.items, updated_at=excluded.updated_at",
-            args: [Number(fileId), Number(page), JSON.stringify(items || []), Date.now()],
+            args: [Number(fileId), Number(page), JSON.stringify(items), Date.now()],
           });
           return json({ ok: true });
         }
         case "/r2/kv": {
+          if (!body.key || typeof body.key !== "string") throw new Error("Ajuste inválido.");
           if (body.value === null || body.value === undefined) {
             await client.execute({ sql: "DELETE FROM r2_kv WHERE key=?", args: [String(body.key)] });
           } else {
@@ -218,17 +238,29 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
         case "/r2/protect": {
           const pw = String(body.password || "");
           if (pw.length < 4) throw new Error("Senha muito curta (mínimo 4 caracteres).");
+          if (pw.includes('"')) throw new Error("A senha não pode ter aspas duplas.");
+          if (/[,=]/.test(pw)) throw new Error("A senha não pode ter vírgula nem sinal de igual.");
           const doc = openPdf(b64ToBytes(body.dataBase64), body.currentPassword);
           try {
-            const opts = `encrypt=aes-256,user-password=${pw.replace(/[,=]/g, "")},owner-password=${pw.replace(/[,=]/g, "")},garbage=4,compress=yes`;
+            // Sem aspas em volta: no servidor o parser do mupdf guarda as aspas
+            // como parte da senha, e vírgula/igual cortam a senha (rejeitados acima).
+            // A conferência abaixo garante que a cópia abre com a senha digitada.
+            const opts = 'encrypt=aes-256,user-password=' + pw + ',owner-password=' + pw + ',garbage=4,compress=yes';
             const out = doc.saveToBuffer(opts).asUint8Array();
+            // Confere que a cópia abre com a senha digitada antes de guardar.
+            const check = new mupdf.PDFDocument(out);
+            const abre = !check.needsPassword() || !!check.authenticatePassword(pw);
+            check.destroy();
+            if (!abre) throw new Error("Não consegui proteger com essa senha. Tenta outra.");
             const file = await storePdf(String(body.name || "protegido.pdf"), out);
             return json({ file });
           } finally { doc.destroy(); }
         }
         case "/r2/unprotect": {
           const bytes = b64ToBytes(body.dataBase64);
-          const doc = new mupdf.PDFDocument(bytes);
+          let doc: any;
+          try { doc = new mupdf.PDFDocument(bytes); doc.countPages(); }
+          catch { try { doc?.destroy(); } catch {} throw new Error("Não consegui abrir esse PDF. Ele pode estar corrompido ou com senha."); }
           try {
             if (!doc.needsPassword()) throw new Error("Esse PDF não tem senha.");
             if (!body.password || !doc.authenticatePassword(String(body.password)))
@@ -252,6 +284,8 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
           const doc = openPdf(b64ToBytes(body.dataBase64), body.password);
           try {
             const pageIndex = Math.max(0, Number(body.page || 1) - 1);
+            if (pageIndex >= doc.countPages())
+              throw new Error("Essa página não existe nesse PDF (ele tem " + doc.countPages() + ").");
             const [W, H] = pageSize(doc, pageIndex);
             let ops = "";
             const resources: any = {};
@@ -312,6 +346,8 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
           } else {
             const doc = openPdf(b64ToBytes(body.dataBase64), body.password);
             try {
+              if (page < 1 || page > doc.countPages())
+                throw new Error("Essa página não existe nesse PDF (ele tem " + doc.countPages() + ").");
               const p = doc.loadPage(Math.max(0, page - 1));
               const pix = p.toPixmap(mupdf.Matrix.scale(2.5, 2.5), mupdf.ColorSpace.DeviceRGB, false);
               png = pix.asPNG();
@@ -331,35 +367,71 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
           const ann = await client.execute("SELECT file_id,page,items FROM r2_annotations");
           const ocr = await client.execute("SELECT file_id,page,text FROM r2_ocr");
           const kv = await client.execute("SELECT key,value FROM r2_kv");
+          // Nome de cada arquivo junto: se a biblioteca for restaurada do zero,
+          // os ids mudam e o import casa marcações/OCR pelo nome.
+          const ids = new Set<number>();
+          for (const r of [...ann.rows, ...ocr.rows]) ids.add(Number(r.file_id));
+          const files: any[] = [];
+          for (const id of ids) {
+            const f = await client.execute({ sql: "SELECT id,name FROM files WHERE id=?", args: [id] });
+            if (f.rows.length) files.push({ id, name: String(f.rows[0].name) });
+          }
+          const parse = (v: any, fallback: any) => { try { return JSON.parse(String(v)); } catch { return fallback; } };
           return json({
             rodada2: 1,
-            annotations: ann.rows.map((r: any) => ({ fileId: Number(r.file_id), page: Number(r.page), items: JSON.parse(String(r.items)) })),
+            files,
+            annotations: ann.rows.map((r: any) => ({ fileId: Number(r.file_id), page: Number(r.page), items: parse(r.items, []) })),
             ocr: ocr.rows.map((r: any) => ({ fileId: Number(r.file_id), page: Number(r.page), text: String(r.text) })),
-            kv: kv.rows.map((r: any) => ({ key: String(r.key), value: JSON.parse(String(r.value)) })),
+            kv: kv.rows.map((r: any) => ({ key: String(r.key), value: parse(r.value, null) })).filter((e: any) => e.value !== null),
           });
         }
         case "/r2/backup-import": {
           const data = body.data || {};
-          let n = 0;
+          if (!Array.isArray(data.annotations) && !Array.isArray(data.ocr) && !Array.isArray(data.kv))
+            return json({ ok: true, imported: 0, skipped: 0, semExtras: true });
+          // Mapa id antigo -> id atual: pelo nome (biblioteca restaurada) ou
+          // pelo próprio id se o arquivo ainda existe aqui.
+          const atuais = await client.execute("SELECT id,name FROM files");
+          const porNome = new Map<string, number>();
+          const existentes = new Set<number>();
+          for (const r of atuais.rows) {
+            existentes.add(Number(r.id));
+            if (!porNome.has(String(r.name))) porNome.set(String(r.name), Number(r.id));
+          }
+          const nomeAntigo = new Map<number, string>();
+          for (const f of data.files || []) if (f && f.name) nomeAntigo.set(Number(f.id), String(f.name));
+          const mapa = (oldId: any): number | null => {
+            const id = Number(oldId);
+            const nome = nomeAntigo.get(id);
+            if (nome && porNome.has(nome)) return porNome.get(nome)!;
+            if (existentes.has(id)) return id;
+            return null;
+          };
+          let n = 0, skipped = 0;
           for (const a of data.annotations || []) {
+            const fileId = a && mapa(a.fileId);
+            if (!fileId || !Number.isFinite(Number(a.page)) || !Array.isArray(a.items)) { skipped++; continue; }
             await client.execute({
               sql: "INSERT INTO r2_annotations (file_id,page,items,updated_at) VALUES (?,?,?,?) ON CONFLICT(file_id,page) DO UPDATE SET items=excluded.items",
-              args: [Number(a.fileId), Number(a.page), JSON.stringify(a.items || []), Date.now()],
+              args: [fileId, Number(a.page), JSON.stringify(a.items), Date.now()],
             }); n++;
           }
           for (const o of data.ocr || []) {
+            const fileId = o && mapa(o.fileId);
+            if (!fileId || !Number.isFinite(Number(o.page))) { skipped++; continue; }
             await client.execute({
               sql: "INSERT INTO r2_ocr (file_id,page,text,created_at) VALUES (?,?,?,?) ON CONFLICT(file_id,page) DO UPDATE SET text=excluded.text",
-              args: [Number(o.fileId), Number(o.page), String(o.text || ""), Date.now()],
+              args: [fileId, Number(o.page), String(o.text || ""), Date.now()],
             }); n++;
           }
           for (const e of data.kv || []) {
+            if (!e || typeof e.key !== "string" || !e.key) { skipped++; continue; }
             await client.execute({
               sql: "INSERT INTO r2_kv (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-              args: [String(e.key), JSON.stringify(e.value)],
+              args: [e.key, JSON.stringify(e.value)],
             }); n++;
           }
-          return json({ ok: true, imported: n });
+          return json({ ok: true, imported: n, skipped });
         }
         case "/r2/split": {
           // Rodada 3: dividir em partes (intervalos, blocos ou página a página).
@@ -399,9 +471,9 @@ CREATE TABLE IF NOT EXISTS r2_ocr (
           return json({ error: "rota r2 desconhecida" }, 404);
       }
     } catch (err: any) {
-      const msg = err?.message || "falhou";
+      const msg = err?.message || "Não consegui. Tenta de novo.";
       console.error("[r2]", url.pathname, msg);
-      return json({ error: msg }, msg === "SENHA_NECESSARIA" ? 401 : 400);
+      return json({ error: msg }, err?.code === "SENHA_NECESSARIA" ? 401 : 400);
     }
   }
   return handle;
