@@ -4,13 +4,29 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
     <meta name="color-scheme" content="light dark" />
+    <!-- O lang inicial já nasce no idioma salvo no aparelho (a mesma
+         chave que Configurações grava), sem esperar o app montar. -->
+    <script>
+      try {
+        var locales = {
+          pt: "pt-BR", en: "en-US", es: "es-ES", ja: "ja-JP", de: "de-DE",
+          fr: "fr-FR", zh: "zh-CN", ko: "ko-KR", hi: "hi-IN", ru: "ru-RU",
+        };
+        var salvo = window.localStorage.getItem("leitor-pdf-idioma");
+        if (salvo && locales[salvo]) document.documentElement.lang = locales[salvo];
+      } catch (e) { /* fica no pt-BR */ }
+    </script>
+    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
+         lives outside the space's routes and fails auth. O main.tsx troca
+         este href pela logo aprovada assim que o bundle carrega. -->
     <link rel="icon" href="data:," />
     <title>Leitor e Conversor PDF</title>
-  <link rel="stylesheet" crossorigin href="./assets/index-18vasm9e.css"><script type="module" crossorigin src="./assets/index-h6n7e2sf.js"></script></head>
+    
+  <link rel="stylesheet" crossorigin href="./assets/index-0mkpa9ja.css"><script type="module" crossorigin src="./assets/index-xdrz8nvf.js"></script></head>
   <body>
     <div
       data-generated-space-root=""
     ></div>
-    <script src="./ponte.js" defer></script>
+      <script src="./ponte.js" defer></script>
   </body>
 </html>

@@ -1,4 +1,4 @@
-/* Ponte Android — Leitor e Conversor PDF (standalone v1.9).
+/* Ponte Android — Leitor e Conversor PDF (standalone v1.9.1).
    O app em si é o mesmo do espaço (ZIP, AudioBox, 10 idiomas, temas).
    Esta ponte só liga o APK ao app: "abrir com"/compartilhar um PDF ou
    zip de outro app importa pra biblioteca, e os botões de importar
